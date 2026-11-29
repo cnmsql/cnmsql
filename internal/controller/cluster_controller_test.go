@@ -846,6 +846,10 @@ func TestEnsurePodDoesNotRecreateForPrimaryRoleChange(t *testing.T) {
 	}
 }
 
+// A cold volumeSnapshot Backup fences an instance with both the fencing
+// annotation and its own marker. mysqld stopping degrades the Cluster, whose
+// reconcile rewrites the Pod: dropping the marker made the Backup take its own
+// fence for someone else's and abort, leaving the instance fenced.
 func TestEnsurePodPreservesFencingAnnotation(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -859,6 +863,7 @@ func TestEnsurePodPreservesFencingAnnotation(t *testing.T) {
 		t.Fatal(err)
 	}
 	annotations[fencingAnnotation] = routableTrue
+	annotations[snapshotFenceAnnotation] = "cold"
 	existingPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        inst.Name,
@@ -883,6 +888,9 @@ func TestEnsurePodPreservesFencingAnnotation(t *testing.T) {
 	}
 	if got.Annotations[fencingAnnotation] != routableTrue {
 		t.Fatalf("fencing annotation = %q, want true", got.Annotations[fencingAnnotation])
+	}
+	if got.Annotations[snapshotFenceAnnotation] != "cold" {
+		t.Fatalf("snapshot-fence annotation = %q, want the Backup that set the fence", got.Annotations[snapshotFenceAnnotation])
 	}
 }
 

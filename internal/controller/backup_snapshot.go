@@ -62,6 +62,14 @@ const (
 	// it set itself.
 	snapshotFenceAnnotation = "mysql.cnmsql.co/snapshot-fence"
 
+	// snapshotFencedInstanceAnnotation records, on a cold volumeSnapshot
+	// Backup, the instance it fenced once the fence is on. The Pod marker
+	// alone is not enough: a marker lost while the fence stays (another
+	// controller rewriting the Pod's annotations) would make the Backup take
+	// its own fence for someone else's and abort, and its release skip the
+	// unfence, leaving the instance down.
+	snapshotFencedInstanceAnnotation = "mysql.cnmsql.co/snapshot-fenced-instance"
+
 	// snapshotReleaseFinalizer is held on a volumeSnapshot Backup while its
 	// source instance is quiesced, so deleting the Backup mid-hold still
 	// releases the lock or the fence.
@@ -399,10 +407,13 @@ func (r *BackupReconciler) prepareSnapshotSource(
 		return nil, false, err
 	}
 	if pod.Annotations[snapshotFenceAnnotation] != backup.Name {
-		if isPodFenced(pod) {
+		ours := backupFencedInstance(backup, instance)
+		if isPodFenced(pod) && !ours {
 			return nil, false, r.abortVolumeSnapshot(ctx, backup, cluster, reasonFencedInstancesPresent,
 				fmt.Sprintf("Instance %s was fenced by someone else", instance))
 		}
+		// Fence the instance, or put back the marker of the fence this Backup
+		// set: its release looks for it.
 		patch := client.MergeFrom(pod.DeepCopy())
 		if pod.Annotations == nil {
 			pod.Annotations = map[string]string{}
@@ -412,7 +423,22 @@ func (r *BackupReconciler) prepareSnapshotSource(
 		if err := r.Patch(ctx, pod, patch); err != nil {
 			return nil, false, err
 		}
+		if ours {
+			logf.FromContext(ctx).Info("Restored the fence marker of a cold volume snapshot",
+				"backup", backup.Name, "instance", instance)
+			return nil, false, nil
+		}
 		logf.FromContext(ctx).Info("Fenced instance for a cold volume snapshot", "backup", backup.Name, "instance", instance)
+	}
+	// Recorded right after the fence lands, never before, so it never claims a
+	// fence another party set before this Backup's patch did. Done here rather
+	// than on the next pass to keep the window where only the marker says the
+	// fence is ours to one API call. A failure retries on the next pass, which
+	// finds the marker.
+	if !backupFencedInstance(backup, instance) {
+		if err := r.recordFencedInstance(ctx, backup, instance); err != nil {
+			return nil, false, err
+		}
 		return nil, false, nil
 	}
 	state, err := r.snapshotControl().SnapshotState(ctx, cluster, instance)
@@ -526,7 +552,7 @@ func (r *BackupReconciler) finalizeVolumeSnapshot(
 		if err := r.checkColdCapture(ctx, backup, cluster); err != nil {
 			return ctrl.Result{}, err
 		}
-		if err := r.unfenceSnapshotSource(ctx, backup.Namespace, instance, backup.Name); err != nil {
+		if err := r.unfenceSnapshotSource(ctx, backup); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -664,7 +690,7 @@ func (r *BackupReconciler) releaseSnapshotSource(ctx context.Context, backup *my
 				logf.FromContext(ctx).V(1).Info("Could not clear the cold snapshot anchor capture", "error", err.Error())
 			}
 		}
-		return r.unfenceSnapshotSource(ctx, backup.Namespace, instance, backup.Name)
+		return r.unfenceSnapshotSource(ctx, backup)
 	}
 	if cluster == nil {
 		return nil
@@ -680,14 +706,20 @@ func (r *BackupReconciler) releaseSnapshotSource(ctx context.Context, backup *my
 	return nil
 }
 
-// unfenceSnapshotSource clears the fencing annotation on instance when this
-// Backup set it.
-func (r *BackupReconciler) unfenceSnapshotSource(ctx context.Context, namespace, instance, backupName string) error {
+// unfenceSnapshotSource clears the fence a cold volumeSnapshot Backup set on
+// its source instance. The fence is this Backup's when the Pod marker names
+// it, or when the marker is gone and the Backup recorded fencing that
+// instance. A marker naming another Backup, or a fence nobody recorded, is
+// left alone.
+func (r *BackupReconciler) unfenceSnapshotSource(ctx context.Context, backup *mysqlv1alpha1.Backup) error {
+	instance := backup.Status.InstanceName
 	pod := &corev1.Pod{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: instance}, pod); err != nil {
+	if err := r.Get(ctx, types.NamespacedName{Namespace: backup.Namespace, Name: instance}, pod); err != nil {
 		return client.IgnoreNotFound(err)
 	}
-	if pod.Annotations[snapshotFenceAnnotation] != backupName {
+	marker, marked := pod.Annotations[snapshotFenceAnnotation]
+	ours := marker == backup.Name || (!marked && isPodFenced(pod) && backupFencedInstance(backup, instance))
+	if !ours {
 		return nil
 	}
 	patch := client.MergeFrom(pod.DeepCopy())
@@ -696,8 +728,23 @@ func (r *BackupReconciler) unfenceSnapshotSource(ctx context.Context, namespace,
 	if err := r.Patch(ctx, pod, patch); err != nil {
 		return err
 	}
-	logf.FromContext(ctx).Info("Unfenced instance after a cold volume snapshot", "backup", backupName, "instance", instance)
+	logf.FromContext(ctx).Info("Unfenced instance after a cold volume snapshot", "backup", backup.Name, "instance", instance)
 	return nil
+}
+
+// backupFencedInstance reports whether backup recorded fencing instance.
+func backupFencedInstance(backup *mysqlv1alpha1.Backup, instance string) bool {
+	return instance != "" && backup.Annotations[snapshotFencedInstanceAnnotation] == instance
+}
+
+// recordFencedInstance records on backup that it fenced instance.
+func (r *BackupReconciler) recordFencedInstance(ctx context.Context, backup *mysqlv1alpha1.Backup, instance string) error {
+	patch := client.MergeFrom(backup.DeepCopy())
+	if backup.Annotations == nil {
+		backup.Annotations = map[string]string{}
+	}
+	backup.Annotations[snapshotFencedInstanceAnnotation] = instance
+	return r.Patch(ctx, backup, patch)
 }
 
 // fencedInstances lists the cluster's instances whose Pod is fenced.

@@ -566,7 +566,12 @@ the decision:
 - **`mysql.cnmsql.co/snapshot-release` finalizer** is held from before the
   prepare step to the release, so a Backup deleted mid-hold still releases its
   source. The cold fence is marked with `mysql.cnmsql.co/snapshot-fence` so the
-  release only ever clears a fence it set.
+  release only ever clears a fence it set. The Cluster controller keeps that
+  marker when it rewrites the Pod's annotations, and the Backup also records the
+  fenced instance (`mysql.cnmsql.co/snapshot-fenced-instance`) once the fence
+  lands. A lost marker is then put back rather than read as someone else's
+  fence, and the release still unfences. Without that, a failed cold snapshot
+  could leave its instance fenced and stopped.
 - **The hold polls every 2 s**, not 10 s: every poll the hold lasts is a write
   stall on a primary target. After the release it polls every 10 s.
 - **The adopt sentinel holds the adopting cluster's UID**, and the adoption

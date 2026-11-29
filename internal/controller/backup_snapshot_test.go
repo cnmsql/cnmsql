@@ -851,3 +851,101 @@ func TestVolumeSnapshotRetentionExpiredBackupKeepsItsCleanupFinalizer(t *testing
 		t.Fatal("a Retain Backup that retention expired lost the finalizer that deletes its VolumeSnapshot")
 	}
 }
+
+// podAnnotations reads the source replica's annotations.
+func sourcePodAnnotations(t *testing.T, r *BackupReconciler) map[string]string {
+	t.Helper()
+	pod := &corev1.Pod{}
+	if err := r.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "demo-2"}, pod); err != nil {
+		t.Fatal(err)
+	}
+	return pod.Annotations
+}
+
+// dropFenceMarker removes the Backup's marker from the source Pod and keeps
+// the fence, as a controller rewriting the Pod's annotations would.
+func dropFenceMarker(t *testing.T, r *BackupReconciler) {
+	t.Helper()
+	pod := &corev1.Pod{}
+	if err := r.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "demo-2"}, pod); err != nil {
+		t.Fatal(err)
+	}
+	delete(pod.Annotations, snapshotFenceAnnotation)
+	if err := r.Update(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func coldBackupFenced(t *testing.T) (*BackupReconciler, *fakeSnapshotClient, *mysqlv1alpha1.Backup) {
+	t.Helper()
+	snapshots := &fakeSnapshotClient{}
+	backup := snapshotBackup()
+	backup.Spec.Online = new(false)
+	objs := append(snapshotVolumeObjects(), snapshotCluster(), backup, readyReplicaPod())
+	r := newSnapshotReconciler(t, snapshots, objs...)
+	reconcileBackup(t, r, backup) // finalizer
+	reconcileBackup(t, r, backup) // fence and record it
+	if got := getSnapshotBackup(t, r, backup.Name).Annotations[snapshotFencedInstanceAnnotation]; got != "demo-2" {
+		t.Fatalf("fenced instance not recorded on the Backup: %q", got)
+	}
+	return r, snapshots, backup
+}
+
+func TestVolumeSnapshotColdSurvivesALostFenceMarker(t *testing.T) {
+	t.Parallel()
+	r, snapshots, backup := coldBackupFenced(t)
+
+	dropFenceMarker(t, r)
+	reconcileBackup(t, r, backup)
+	if got := getSnapshotBackup(t, r, backup.Name); got.Status.Phase == mysqlv1alpha1.BackupPhaseFailed {
+		t.Fatalf("the Backup took its own fence for someone else's: %s", got.Status.Error)
+	}
+	if got := sourcePodAnnotations(t, r); got[snapshotFenceAnnotation] != backup.Name || got[fencingAnnotation] != routableTrue {
+		t.Fatalf("fence marker not restored: %v", got)
+	}
+
+	snapshots.state = webserver.SnapshotState{Fenced: true, MysqldStopped: true}
+	reconcileBackup(t, r, backup) // arm and cut
+	provisionSnapshot(t, r, backup.Name, true)
+	snapshots.state.Cold = &webserver.ColdSnapshotStatus{BackupName: backup.Name}
+	dropFenceMarker(t, r)
+	reconcileBackup(t, r, backup) // release
+	if got := sourcePodAnnotations(t, r); got[fencingAnnotation] != "" {
+		t.Fatalf("the source stayed fenced after the cut: %v", got)
+	}
+}
+
+func TestVolumeSnapshotColdAbortUnfencesWithoutTheMarker(t *testing.T) {
+	t.Parallel()
+	r, _, backup := coldBackupFenced(t)
+	dropFenceMarker(t, r)
+
+	latest := getSnapshotBackup(t, r, backup.Name)
+	past := metav1.NewTime(time.Now().Add(-time.Hour))
+	latest.Status.StartedAt = &past
+	if err := r.Status().Update(context.Background(), latest); err != nil {
+		t.Fatal(err)
+	}
+	reconcileBackup(t, r, backup)
+	expectBackupFailed(t, r, backup.Name, reasonSnapshotLockExpired)
+	if got := sourcePodAnnotations(t, r); got[fencingAnnotation] != "" {
+		t.Fatalf("a failed cold snapshot left its source fenced: %v", got)
+	}
+}
+
+func TestVolumeSnapshotColdLeavesSomeoneElsesFence(t *testing.T) {
+	t.Parallel()
+	snapshots := &fakeSnapshotClient{}
+	backup := snapshotBackup()
+	backup.Spec.Online = new(false)
+	pod := readyReplicaPod()
+	pod.Annotations = map[string]string{fencingAnnotation: routableTrue}
+	objs := append(snapshotVolumeObjects(), snapshotCluster(), backup, pod)
+	r := newSnapshotReconciler(t, snapshots, objs...)
+	reconcileBackup(t, r, backup) // finalizer
+	reconcileBackup(t, r, backup)
+	expectBackupFailed(t, r, backup.Name, reasonFencedInstancesPresent)
+	if got := sourcePodAnnotations(t, r); got[fencingAnnotation] != routableTrue {
+		t.Fatalf("the Backup cleared a fence it did not set: %v", got)
+	}
+}

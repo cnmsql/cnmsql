@@ -531,7 +531,10 @@ func servicePorts() []corev1.ServicePort {
 
 // podAnnotationsOwnedElsewhere are the instance Pod annotations that are not
 // part of the Pod template, so ensurePod keeps whatever value they hold:
-//   - fencing is set by users, and read by reconcileFencing;
+//   - fencing is set by users or by a cold volumeSnapshot Backup, and read by
+//     reconcileFencing;
+//   - snapshot-fence names the cold volumeSnapshot Backup that set fencing,
+//     so its release clears only a fence it set;
 //   - unreachable-since is stamped and cleared by the routing guard;
 //   - reload-applied records the reload token an instance already applied;
 //   - the force-quorum-members and force-group-rebootstrap doorbells are
@@ -539,6 +542,7 @@ func servicePorts() []corev1.ServicePort {
 //   - the group-observation doorbell is published by the in-Pod reconciler.
 var podAnnotationsOwnedElsewhere = []string{
 	fencingAnnotation,
+	snapshotFenceAnnotation,
 	unreachableSinceAnnotation,
 	reloadAppliedAnnotation,
 	forceQuorumMembersAnnotation,
