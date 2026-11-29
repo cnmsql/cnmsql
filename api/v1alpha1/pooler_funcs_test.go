@@ -132,6 +132,13 @@ func TestPoolerValidate(t *testing.T) {
 			wantField: "spec.proxysql.parameters[mysql-have_ssl]",
 		},
 		{
+			name: "owned monitor parameter",
+			mutate: func(p *Pooler) {
+				p.Spec.ProxySQL = &ProxySQLConfiguration{Parameters: map[string]string{"mysql-monitor_enabled": "false"}}
+			},
+			wantField: "spec.proxysql.parameters[mysql-monitor_enabled]",
+		},
+		{
 			name: "allowed parameter",
 			mutate: func(p *Pooler) {
 				p.Spec.ProxySQL = &ProxySQLConfiguration{Parameters: map[string]string{"mysql-connect_timeout_server_max": "5000"}}

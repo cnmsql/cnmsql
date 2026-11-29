@@ -35,6 +35,8 @@ const (
 // them. split routes plain SELECTs on the writer port to the split-reader
 // hostgroup; readOnlyPort routes everything on the read-only port to replicas.
 func (a *Applier) ApplyRules(ctx context.Context, split, readOnly bool) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	tx, err := a.begin(ctx)
 	if err != nil {
 		return err

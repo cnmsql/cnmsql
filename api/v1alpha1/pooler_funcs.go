@@ -28,6 +28,7 @@ var poolerOwnedParameters = map[string]bool{
 	"mysql-default_authentication_plugin": true,
 	"mysql-have_ssl":                      true,
 	"mysql-interfaces":                    true,
+	"mysql-monitor_enabled":               true,
 	"mysql-monitor_username":              true,
 	"mysql-monitor_password":              true,
 }

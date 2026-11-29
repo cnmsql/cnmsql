@@ -28,10 +28,10 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/cnmsql/cnmsql/api/v1alpha1"
 	"github.com/cnmsql/cnmsql/pkg/management/mysql/user"
@@ -43,10 +43,18 @@ const (
 	hostgroupReplica     = 30
 )
 
-var variableName = regexp.MustCompile(`^[a-z]+-[a-z0-9_]+$`)
+// Applier applies state to a ProxySQL admin interface. All public methods are
+// safe for concurrent use: a mutex is held for the whole of each call, as
+// overlapping transactions on the admin interface fail.
+type Applier struct {
+	DB *sql.DB
 
-// Applier applies state to a ProxySQL admin interface.
-type Applier struct{ DB *sql.DB }
+	mu sync.Mutex
+	// usersDirty is set once mysql_users memory may differ from runtime and
+	// cleared only after LOAD MYSQL USERS TO RUNTIME succeeds, so a failed
+	// LOAD is retried on the next call even when there is no diff.
+	usersDirty bool
+}
 
 type tx struct {
 	conn *sql.Conn
@@ -103,6 +111,8 @@ func (a *Applier) load(ctx context.Context, what string) error {
 
 // Version returns the ProxySQL version, e.g. 3.0.13-613-ge49994f -> 3, 0, 13.
 func (a *Applier) Version(ctx context.Context) (major, minor, patch int, err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	var v string
 	if err = a.DB.QueryRowContext(ctx, "SELECT @@version").Scan(&v); err != nil {
 		return 0, 0, 0, fmt.Errorf("reading ProxySQL version: %w", err)
@@ -123,6 +133,8 @@ func (a *Applier) Version(ctx context.Context) (major, minor, patch int, err err
 
 // ApplyServers replaces mysql_servers with the given routing table.
 func (a *Applier) ApplyServers(ctx context.Context, servers []v1alpha1.PoolerServer) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	ids := map[string]int{
 		v1alpha1.PoolerHostgroupWriter:      hostgroupWriter,
 		v1alpha1.PoolerHostgroupSplitReader: hostgroupSplitReader,
@@ -159,6 +171,8 @@ func (a *Applier) ApplyServers(ctx context.Context, servers []v1alpha1.PoolerSer
 // already match is left alone: rewriting it would drop ProxySQL's cached
 // clear-text password and force clients back to a TLS first login.
 func (a *Applier) ApplyUsers(ctx context.Context, users []user.PoolerUser) (changed int, err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	rows, err := a.DB.QueryContext(ctx, "SELECT username, HEX(password), use_ssl FROM mysql_users")
 	if err != nil {
 		return 0, fmt.Errorf("reading mysql_users: %w", err)
@@ -221,6 +235,12 @@ func (a *Applier) ApplyUsers(ctx context.Context, users []user.PoolerUser) (chan
 		ops = append(ops, op{"DELETE FROM mysql_users WHERE username = ?", []any{name}})
 	}
 	if len(ops) == 0 {
+		if a.usersDirty {
+			if err := a.load(ctx, "USERS"); err != nil {
+				return 0, err
+			}
+			a.usersDirty = false
+		}
 		return 0, nil
 	}
 
@@ -234,31 +254,32 @@ func (a *Applier) ApplyUsers(ctx context.Context, users []user.PoolerUser) (chan
 			return 0, err
 		}
 	}
+	a.usersDirty = true
 	if err := t.commit(ctx); err != nil {
 		return 0, err
 	}
 	if err := a.load(ctx, "USERS"); err != nil {
 		return 0, err
 	}
+	a.usersDirty = false
 	return len(ops), nil
 }
 
 // ApplyVariables sets user-supplied ProxySQL variables. Operator-owned
 // variables are refused as defence in depth; the webhook rejects them first.
 func (a *Applier) ApplyVariables(ctx context.Context, params map[string]string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	keys := make([]string, 0, len(params))
 	for k := range params {
 		if v1alpha1.IsPoolerOwnedParameter(k) {
 			return fmt.Errorf("variable %q is managed by the operator", k)
 		}
-		if !variableName.MatchString(k) {
-			return fmt.Errorf("invalid variable name %q", k)
-		}
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		if err := a.exec(ctx, "SET "+k+" = ?", params[k]); err != nil {
+		if err := a.setVariable(ctx, k, params[k], ""); err != nil {
 			return err
 		}
 	}
@@ -269,28 +290,59 @@ func (a *Applier) ApplyVariables(ctx context.Context, params map[string]string) 
 // operator and so is not subject to the owned-variable refusal. The password
 // is never logged or placed in an error message.
 func (a *Applier) SetMonitor(ctx context.Context, enabled bool, username, password string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	steps := []struct{ name, val string }{
 		{"mysql-monitor_enabled", strconv.FormatBool(enabled)},
 		{"mysql-monitor_username", username},
 		{"mysql-monitor_password", password},
 	}
 	for _, s := range steps {
-		if _, err := a.DB.ExecContext(ctx, "SET "+s.name+" = ?", s.val); err != nil {
-			return fmt.Errorf("setting %s: %w", s.name, redact(err, password))
+		secret := ""
+		if s.name == "mysql-monitor_password" {
+			secret = password
+		}
+		if err := a.setVariable(ctx, s.name, s.val, secret); err != nil {
+			return err
 		}
 	}
 	return a.load(ctx, "VARIABLES")
 }
 
+// setVariable writes one variable; an unknown name affects no row and is an
+// error. secret, when set, is scrubbed from any returned error.
+func (a *Applier) setVariable(ctx context.Context, name, value, secret string) error {
+	res, err := a.DB.ExecContext(ctx,
+		"UPDATE global_variables SET variable_value = ? WHERE variable_name = ?", value, name)
+	if err != nil {
+		return fmt.Errorf("setting %s: %w", name, redact(err, secret))
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return fmt.Errorf("unknown ProxySQL variable %q", name)
+	}
+	return nil
+}
+
+// redactedError hides a secret in the message while keeping the error chain.
+type redactedError struct {
+	err    error
+	secret string
+}
+
+func (e *redactedError) Error() string { return strings.ReplaceAll(e.err.Error(), e.secret, "***") }
+func (e *redactedError) Unwrap() error { return e.err }
+
 func redact(err error, secret string) error {
 	if secret == "" {
 		return err
 	}
-	return fmt.Errorf("%s", strings.ReplaceAll(err.Error(), secret, "***"))
+	return &redactedError{err: err, secret: secret}
 }
 
 // SetPaused pauses or resumes ProxySQL's traffic processing.
 func (a *Applier) SetPaused(ctx context.Context, paused bool) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	if paused {
 		return a.exec(ctx, "PROXYSQL PAUSE")
 	}

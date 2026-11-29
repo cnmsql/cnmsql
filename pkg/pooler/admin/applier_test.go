@@ -18,6 +18,7 @@ package admin
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -66,10 +67,12 @@ func TestApplyServersWritesAllHostgroups(t *testing.T) {
 }
 
 func TestApplyServersRejectsUnknownHostgroup(t *testing.T) {
-	a, _ := newApplier(t)
-	if err := a.ApplyServers(context.Background(), []v1alpha1.PoolerServer{{Hostgroup: "x"}}); err == nil {
-		t.Fatal("expected error")
+	a, m := newApplier(t)
+	err := a.ApplyServers(context.Background(), []v1alpha1.PoolerServer{{Hostgroup: "x"}})
+	if err == nil || !strings.Contains(err.Error(), "unknown hostgroup") {
+		t.Fatalf("err=%v", err)
 	}
+	done(t, m)
 }
 
 func TestApplyRulesSplitAndReadOnly(t *testing.T) {
@@ -158,9 +161,11 @@ func TestApplyVariablesRejectsOwned(t *testing.T) {
 	done(t, m)
 }
 
+const setVar = "UPDATE global_variables SET variable_value = ? WHERE variable_name = ?"
+
 func TestApplyVariables(t *testing.T) {
 	a, m := newApplier(t)
-	m.ExpectExec("SET mysql-max_connections = ?").WithArgs("500").WillReturnResult(sqlmock.NewResult(0, 1))
+	m.ExpectExec(setVar).WithArgs("500", "mysql-max_connections").WillReturnResult(sqlmock.NewResult(0, 1))
 	m.ExpectExec("LOAD MYSQL VARIABLES TO RUNTIME").WillReturnResult(sqlmock.NewResult(0, 0))
 	if err := a.ApplyVariables(context.Background(), map[string]string{"mysql-max_connections": "500"}); err != nil {
 		t.Fatal(err)
@@ -168,18 +173,21 @@ func TestApplyVariables(t *testing.T) {
 	done(t, m)
 }
 
-func TestApplyVariablesRejectsBadName(t *testing.T) {
-	a, _ := newApplier(t)
-	if err := a.ApplyVariables(context.Background(), map[string]string{"x; DROP": "1"}); err == nil {
-		t.Fatal("expected error")
+func TestApplyVariablesUnknownVariable(t *testing.T) {
+	a, m := newApplier(t)
+	m.ExpectExec(setVar).WithArgs("1", "mysql-nope").WillReturnResult(sqlmock.NewResult(0, 0))
+	err := a.ApplyVariables(context.Background(), map[string]string{"mysql-nope": "1"})
+	if err == nil || !strings.Contains(err.Error(), "mysql-nope") {
+		t.Fatalf("err=%v", err)
 	}
+	done(t, m)
 }
 
 func TestSetMonitor(t *testing.T) {
 	a, m := newApplier(t)
-	m.ExpectExec("SET mysql-monitor_enabled = ?").WithArgs("true").WillReturnResult(sqlmock.NewResult(0, 1))
-	m.ExpectExec("SET mysql-monitor_username = ?").WithArgs("mon").WillReturnResult(sqlmock.NewResult(0, 1))
-	m.ExpectExec("SET mysql-monitor_password = ?").WithArgs("pw").WillReturnResult(sqlmock.NewResult(0, 1))
+	m.ExpectExec(setVar).WithArgs("true", "mysql-monitor_enabled").WillReturnResult(sqlmock.NewResult(0, 1))
+	m.ExpectExec(setVar).WithArgs("mon", "mysql-monitor_username").WillReturnResult(sqlmock.NewResult(0, 1))
+	m.ExpectExec(setVar).WithArgs("pw", "mysql-monitor_password").WillReturnResult(sqlmock.NewResult(0, 1))
 	m.ExpectExec("LOAD MYSQL VARIABLES TO RUNTIME").WillReturnResult(sqlmock.NewResult(0, 0))
 	if err := a.SetMonitor(context.Background(), true, "mon", "pw"); err != nil {
 		t.Fatal(err)
@@ -187,14 +195,26 @@ func TestSetMonitor(t *testing.T) {
 	done(t, m)
 }
 
-func TestSetMonitorErrorOmitsPassword(t *testing.T) {
+func TestSetMonitorErrorOmitsPasswordKeepsChain(t *testing.T) {
 	a, m := newApplier(t)
-	m.ExpectExec("SET mysql-monitor_enabled = ?").WithArgs("false").WillReturnResult(sqlmock.NewResult(0, 1))
-	m.ExpectExec("SET mysql-monitor_username = ?").WithArgs("mon").WillReturnResult(sqlmock.NewResult(0, 1))
-	m.ExpectExec("SET mysql-monitor_password = ?").WithArgs("secretpw").WillReturnError(context.DeadlineExceeded)
+	m.ExpectExec(setVar).WithArgs("false", "mysql-monitor_enabled").WillReturnResult(sqlmock.NewResult(0, 1))
+	m.ExpectExec(setVar).WithArgs("mon", "mysql-monitor_username").WillReturnResult(sqlmock.NewResult(0, 1))
+	m.ExpectExec(setVar).WithArgs("secretpw", "mysql-monitor_password").
+		WillReturnError(errors.New("bad value secretpw: " + context.DeadlineExceeded.Error()))
 	err := a.SetMonitor(context.Background(), false, "mon", "secretpw")
 	if err == nil || strings.Contains(err.Error(), "secretpw") {
 		t.Fatalf("err=%v", err)
+	}
+	done(t, m)
+}
+
+func TestRedactKeepsChain(t *testing.T) {
+	err := redact(context.DeadlineExceeded, "x")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("chain lost")
+	}
+	if redact(context.DeadlineExceeded, "") != context.DeadlineExceeded {
+		t.Fatal("empty secret must pass through")
 	}
 }
 
@@ -218,4 +238,59 @@ func TestVersionParse(t *testing.T) {
 	if err != nil || ma != 3 || mi != 0 || p != 13 {
 		t.Fatalf("%d.%d.%d %v", ma, mi, p, err)
 	}
+}
+
+func TestApplyUsersFailedLoadIsRetried(t *testing.T) {
+	a, m := newApplier(t)
+	in := []user.PoolerUser{{Name: "new", AuthenticationStringHex: "DD"}}
+	m.ExpectQuery(selUsers).WillReturnRows(sqlmock.NewRows([]string{"username", "HEX(password)", "use_ssl"}))
+	m.ExpectExec("BEGIN").WillReturnResult(sqlmock.NewResult(0, 0))
+	m.ExpectExec(insUser).WithArgs("new", "DD", 0).WillReturnResult(sqlmock.NewResult(1, 1))
+	m.ExpectExec("COMMIT").WillReturnResult(sqlmock.NewResult(0, 0))
+	m.ExpectExec("LOAD MYSQL USERS TO RUNTIME").WillReturnError(errors.New("boom"))
+	if _, err := a.ApplyUsers(context.Background(), in); err == nil {
+		t.Fatal("expected error")
+	}
+	m.ExpectQuery(selUsers).WillReturnRows(sqlmock.NewRows([]string{"username", "HEX(password)", "use_ssl"}).
+		AddRow("new", "DD", 0))
+	m.ExpectExec("LOAD MYSQL USERS TO RUNTIME").WillReturnResult(sqlmock.NewResult(0, 0))
+	if _, err := a.ApplyUsers(context.Background(), in); err != nil {
+		t.Fatal(err)
+	}
+	// dirty flag cleared: a third identical call does not LOAD
+	m.ExpectQuery(selUsers).WillReturnRows(sqlmock.NewRows([]string{"username", "HEX(password)", "use_ssl"}).
+		AddRow("new", "DD", 0))
+	if _, err := a.ApplyUsers(context.Background(), in); err != nil {
+		t.Fatal(err)
+	}
+	done(t, m)
+}
+
+func TestApplyUsersSSLOnlyChange(t *testing.T) {
+	a, m := newApplier(t)
+	m.ExpectQuery(selUsers).WillReturnRows(sqlmock.NewRows([]string{"username", "HEX(password)", "use_ssl"}).
+		AddRow("app", "AA", 0))
+	m.ExpectExec("BEGIN").WillReturnResult(sqlmock.NewResult(0, 0))
+	m.ExpectExec(updUser).WithArgs("AA", 1, "app").WillReturnResult(sqlmock.NewResult(0, 1))
+	m.ExpectExec("COMMIT").WillReturnResult(sqlmock.NewResult(0, 0))
+	m.ExpectExec("LOAD MYSQL USERS TO RUNTIME").WillReturnResult(sqlmock.NewResult(0, 0))
+	in := []user.PoolerUser{{Name: "app", AuthenticationStringHex: "AA", RequireSSL: true}}
+	n, err := a.ApplyUsers(context.Background(), in)
+	if err != nil || n != 1 {
+		t.Fatalf("n=%d err=%v", n, err)
+	}
+	done(t, m)
+}
+
+func TestApplyRulesReadOnlyOnly(t *testing.T) {
+	a, m := newApplier(t)
+	m.ExpectExec("BEGIN").WillReturnResult(sqlmock.NewResult(0, 0))
+	m.ExpectExec(delRules).WillReturnResult(sqlmock.NewResult(0, 0))
+	m.ExpectExec(insRO).WillReturnResult(sqlmock.NewResult(1, 1))
+	m.ExpectExec("COMMIT").WillReturnResult(sqlmock.NewResult(0, 0))
+	m.ExpectExec("LOAD MYSQL QUERY RULES TO RUNTIME").WillReturnResult(sqlmock.NewResult(0, 0))
+	if err := a.ApplyRules(context.Background(), false, true); err != nil {
+		t.Fatal(err)
+	}
+	done(t, m)
 }
