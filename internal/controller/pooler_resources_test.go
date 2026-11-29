@@ -65,11 +65,13 @@ func poolerReconciler(t *testing.T, objs ...client.Object) *PoolerReconciler {
 			WithScheme(scheme).
 			WithObjects(objs...).
 			WithStatusSubresource(&mysqlv1alpha1.Pooler{}).
+			WithIndex(&mysqlv1alpha1.Pooler{}, poolerClusterIndex, poolerClusterName).
 			Build(),
 		Scheme:            scheme,
 		Recorder:          record.NewFakeRecorder(10),
 		OperatorImageName: testOperatorImage,
 		PoolerImageName:   defaultPoolerImage,
+		ControlClient:     &fakePoolerControl{},
 	}
 }
 

@@ -19,7 +19,13 @@ package controller
 import (
 	"context"
 	"fmt"
+	"time"
 
+	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -27,15 +33,41 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	mysqlv1alpha1 "github.com/cnmsql/cnmsql/api/v1alpha1"
+	"github.com/cnmsql/cnmsql/pkg/management/mysql/user"
 )
 
 // poolerReasonClusterNotFound is the Ready reason of a Pooler whose Cluster
 // does not exist.
 const poolerReasonClusterNotFound = "ClusterNotFound"
+
+const (
+	// poolerResyncInterval re-reads the skipped users and the pods' applied
+	// routing besides the watches.
+	poolerResyncInterval = 30 * time.Second
+	// poolerPendingResyncInterval is used while a ready pod has not applied
+	// the routing yet: pods report it over HTTP, which no watch sees.
+	poolerPendingResyncInterval = 5 * time.Second
+)
+
+// PoolerControlClient is what the Pooler controller needs from the instance
+// control API and the pooler pods.
+type PoolerControlClient interface {
+	// ListPoolerUsers reads GET /pooler/users. Only its skipped list may be
+	// kept: the users carry password hashes.
+	ListPoolerUsers(ctx context.Context, cluster *mysqlv1alpha1.Cluster, instanceName string) (*user.PoolerUsersResponse, error)
+	ListUsers(ctx context.Context, cluster *mysqlv1alpha1.Cluster, instanceName string) (*user.ListUsersResponse, error)
+	CreateUser(ctx context.Context, cluster *mysqlv1alpha1.Cluster, instanceName string, req user.CreateUserRequest) error
+	AlterUser(ctx context.Context, cluster *mysqlv1alpha1.Cluster, instanceName string, req user.AlterUserRequest) error
+	// PoolerApplied returns the routing hash a pooler pod last applied.
+	PoolerApplied(ctx context.Context, podIP string) (string, error)
+}
 
 // PoolerReconciler reconciles a Pooler object: a ProxySQL Deployment in front
 // of one Cluster, with its Service, identity, certificates and admin Secret
@@ -50,6 +82,9 @@ type PoolerReconciler struct {
 	OperatorImageName string
 	// PoolerImageName is the ProxySQL image used when spec.imageName is empty.
 	PoolerImageName string
+	// ControlClient talks to the instances and the pooler pods; an
+	// HTTPControlClient when nil.
+	ControlClient PoolerControlClient
 
 	// podMonitorAvailable records whether the Prometheus Operator PodMonitor
 	// CRD is installed; detected once in SetupWithManager.
@@ -65,6 +100,9 @@ type PoolerReconciler struct {
 // +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=monitoring.coreos.com,resources=podmonitors,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=cert-manager.io,resources=certificates,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch
+// +kubebuilder:rbac:groups=mysql.cnmsql.co,resources=clusters,verbs=get;list;watch
+// +kubebuilder:rbac:groups=mysql.cnmsql.co,resources=databaseusers,verbs=get;list;watch
 
 // Reconcile drives a Pooler's owned resources to match its spec.
 func (r *PoolerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -98,6 +136,8 @@ func (r *PoolerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}{
 		{"RBAC", func() error { return r.ensurePoolerRBAC(ctx, pooler) }},
 		{"admin Secret", func() error { return r.ensurePoolerAdminSecret(ctx, pooler) }},
+		// The Deployment mounts the monitor Secret, so it exists first.
+		{"monitor Secret", func() error { return r.ensurePoolerMonitorSecret(ctx, cluster) }},
 		{"Certificates", func() error { return r.ensurePoolerCertificates(ctx, pooler, cluster) }},
 		{"Deployment", func() error { return r.ensurePoolerDeployment(ctx, pooler, cluster) }},
 		{"Service", func() error { return r.ensurePoolerService(ctx, pooler) }},
@@ -109,7 +149,28 @@ func (r *PoolerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			return ctrl.Result{}, fmt.Errorf("reconcile pooler %s: %w", step.name, err)
 		}
 	}
-	return ctrl.Result{}, nil
+
+	// The monitor account only matters to ProxySQL's health checks; a primary
+	// that cannot be reached now must not hold back the status.
+	if err := r.reconcilePoolerMonitorAccount(ctx, cluster); err != nil {
+		log.Info("Could not reconcile the pooler monitor account", "error", err.Error())
+	}
+
+	routingPending, err := r.updatePoolerStatus(ctx, pooler, cluster)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("update pooler status: %w", err)
+	}
+	if routingPending {
+		return ctrl.Result{RequeueAfter: poolerPendingResyncInterval}, nil
+	}
+	return ctrl.Result{RequeueAfter: poolerResyncInterval}, nil
+}
+
+func (r *PoolerReconciler) controlClient() PoolerControlClient {
+	if r.ControlClient == nil {
+		r.ControlClient = &HTTPControlClient{Client: r.Client}
+	}
+	return r.ControlClient
 }
 
 // markClusterNotFound reports a missing Cluster and drops the routing table so
@@ -130,9 +191,35 @@ func (r *PoolerReconciler) markClusterNotFound(ctx context.Context, pooler *mysq
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *PoolerReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.ControlClient == nil {
+		r.ControlClient = &HTTPControlClient{Client: r.Client}
+	}
 	r.podMonitorAvailable = podMonitorCRDInstalled(mgr.GetRESTMapper())
-	return ctrl.NewControllerManagedBy(mgr).
+	if err := mgr.GetFieldIndexer().IndexField(
+		context.Background(), &mysqlv1alpha1.Pooler{}, poolerClusterIndex, poolerClusterName,
+	); err != nil {
+		return err
+	}
+
+	hasClusterLabel := predicate.NewPredicateFuncs(func(obj client.Object) bool {
+		return obj.GetLabels()[clusterLabel] != ""
+	})
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&mysqlv1alpha1.Pooler{}).
-		Named("pooler").
-		Complete(r)
+		Owns(&appsv1.Deployment{}).
+		Owns(&corev1.Service{}).
+		Owns(&corev1.Secret{}).
+		Owns(&corev1.ServiceAccount{}).
+		Owns(&rbacv1.Role{}).
+		Owns(&rbacv1.RoleBinding{}).
+		Owns(&policyv1.PodDisruptionBudget{}).
+		Watches(&mysqlv1alpha1.Cluster{}, handler.EnqueueRequestsFromMapFunc(r.poolersForCluster)).
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.poolersForPod),
+			builder.WithPredicates(hasClusterLabel)).
+		Watches(&mysqlv1alpha1.DatabaseUser{}, handler.EnqueueRequestsFromMapFunc(r.annotatePoolersForDatabaseUser))
+	// Without the Prometheus Operator CRD the informer would fail to start.
+	if r.podMonitorAvailable {
+		b = b.Owns(&monitoringv1.PodMonitor{})
+	}
+	return b.Named("pooler").Complete(r)
 }

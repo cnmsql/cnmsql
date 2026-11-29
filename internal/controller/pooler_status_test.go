@@ -1,0 +1,450 @@
+/*
+Copyright 2026 The CNMSQL - CloudNative for MySQL Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	mysqlv1alpha1 "github.com/cnmsql/cnmsql/api/v1alpha1"
+	"github.com/cnmsql/cnmsql/pkg/management/mysql/user"
+	"github.com/cnmsql/cnmsql/pkg/pooler"
+)
+
+// fakePoolerControl is a PoolerControlClient that records calls. CreateUser
+// adds the account to what ListUsers returns, like the real instance.
+type fakePoolerControl struct {
+	mu sync.Mutex
+
+	users   []user.UserInfo
+	created []user.CreateUserRequest
+	altered []user.AlterUserRequest
+
+	poolerUsers      *user.PoolerUsersResponse
+	poolerUsersErr   error
+	poolerUsersCalls []string
+
+	// applied maps a pod IP to the hash its /applied endpoint returns; a
+	// missing IP fails like an unreachable pod.
+	applied map[string]string
+}
+
+func (f *fakePoolerControl) ListPoolerUsers(_ context.Context, _ *mysqlv1alpha1.Cluster, instance string) (*user.PoolerUsersResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.poolerUsersCalls = append(f.poolerUsersCalls, instance)
+	if f.poolerUsersErr != nil {
+		return nil, f.poolerUsersErr
+	}
+	if f.poolerUsers == nil {
+		return &user.PoolerUsersResponse{}, nil
+	}
+	// A copy, so the reconciler dropping the users does not alter the fixture.
+	out := &user.PoolerUsersResponse{
+		Users:   append([]user.PoolerUser(nil), f.poolerUsers.Users...),
+		Skipped: append([]user.PoolerSkippedUser(nil), f.poolerUsers.Skipped...),
+	}
+	return out, nil
+}
+
+func (f *fakePoolerControl) ListUsers(context.Context, *mysqlv1alpha1.Cluster, string) (*user.ListUsersResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return &user.ListUsersResponse{Users: append([]user.UserInfo(nil), f.users...)}, nil
+}
+
+func (f *fakePoolerControl) CreateUser(_ context.Context, _ *mysqlv1alpha1.Cluster, _ string, req user.CreateUserRequest) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.created = append(f.created, req)
+	f.users = append(f.users, user.UserInfo{Name: req.Name, Host: req.Host})
+	return nil
+}
+
+func (f *fakePoolerControl) AlterUser(_ context.Context, _ *mysqlv1alpha1.Cluster, _ string, req user.AlterUserRequest) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.altered = append(f.altered, req)
+	return nil
+}
+
+func (f *fakePoolerControl) PoolerApplied(_ context.Context, podIP string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if hash, ok := f.applied[podIP]; ok {
+		return hash, nil
+	}
+	return "", errors.New("connection refused")
+}
+
+// poolerTestCluster is the demo Cluster with demo-1 as its primary.
+func poolerTestCluster() *mysqlv1alpha1.Cluster {
+	cluster := baseCluster()
+	cluster.UID = "cluster-uid"
+	cluster.Spec.Instances = 2
+	cluster.Status.CurrentPrimary = "demo-1"
+	cluster.Status.TargetPrimary = "demo-1"
+	return cluster
+}
+
+func poolerInstancePod(name, role string, ready bool) *corev1.Pod {
+	pod := routingPod(name, role, ready)
+	pod.Namespace = "default"
+	pod.Labels[clusterLabel] = scheduledTestCluster
+	return &pod
+}
+
+func poolerProxyPod(name, ip string, ready bool) *corev1.Pod {
+	status := corev1.ConditionFalse
+	if ready {
+		status = corev1.ConditionTrue
+	}
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: "default",
+			Labels:    map[string]string{poolerLabel: testPoolerName},
+		},
+		Status: corev1.PodStatus{
+			PodIP:      ip,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: status}},
+		},
+	}
+}
+
+func getPooler(t *testing.T, r *PoolerReconciler) *mysqlv1alpha1.Pooler {
+	t.Helper()
+	got := &mysqlv1alpha1.Pooler{}
+	if err := r.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: testPoolerName}, got); err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+func requireCondition(t *testing.T, p *mysqlv1alpha1.Pooler, condType string, status metav1.ConditionStatus, reason string) *metav1.Condition {
+	t.Helper()
+	cond := meta.FindStatusCondition(p.Status.Conditions, condType)
+	if cond == nil || cond.Status != status || (reason != "" && cond.Reason != reason) {
+		t.Fatalf("%s condition = %+v, want status %s reason %q", condType, cond, status, reason)
+	}
+	return cond
+}
+
+func TestPoolerStatusRoutingFromCluster(t *testing.T) {
+	t.Parallel()
+	cluster := poolerTestCluster()
+	primary := poolerInstancePod("demo-1", rolePrimary, true)
+	replica := poolerInstancePod("demo-2", roleReplica, true)
+	lagging := poolerInstancePod("demo-3", roleReplica, false)
+	r := poolerReconciler(t, basePooler(), cluster, primary, replica, lagging)
+
+	reconcilePooler(t, r, basePooler())
+
+	got := getPooler(t, r)
+	want := computePoolerServers(cluster, []corev1.Pod{*primary, *replica, *lagging})
+	if !reflect.DeepEqual(got.Status.Servers, want) {
+		t.Errorf("servers = %+v\nwant %+v", got.Status.Servers, want)
+	}
+	requireCondition(t, got, mysqlv1alpha1.PoolerConditionWriterAvailable, metav1.ConditionTrue, "")
+}
+
+func TestPoolerStatusReplicaCluster(t *testing.T) {
+	t.Parallel()
+	cluster := poolerTestCluster()
+	cluster.Spec.Replica = &mysqlv1alpha1.ReplicaClusterConfiguration{Enabled: new(true)}
+	r := poolerReconciler(t, basePooler(), cluster,
+		poolerInstancePod("demo-1", rolePrimary, true), poolerInstancePod("demo-2", roleReplica, true))
+
+	reconcilePooler(t, r, basePooler())
+
+	got := getPooler(t, r)
+	requireCondition(t, got, mysqlv1alpha1.PoolerConditionWriterAvailable, metav1.ConditionFalse, "ReplicaCluster")
+	for _, s := range got.Status.Servers {
+		if s.Hostgroup == mysqlv1alpha1.PoolerHostgroupWriter {
+			t.Errorf("replica cluster lists a writer: %+v", s)
+		}
+	}
+}
+
+func TestPoolerStatusWriterUnavailableReasons(t *testing.T) {
+	t.Parallel()
+	switchover := poolerTestCluster()
+	switchover.Status.TargetPrimary = "demo-2"
+	noPrimary := poolerTestCluster()
+	noPrimary.Status.CurrentPrimary = ""
+	noPrimary.Status.TargetPrimary = ""
+	for name, tc := range map[string]struct {
+		cluster *mysqlv1alpha1.Cluster
+		reason  string
+	}{
+		"switchover": {switchover, "SwitchoverInProgress"},
+		"no primary": {noPrimary, "NoPrimary"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := poolerReconciler(t, basePooler(), tc.cluster,
+				poolerInstancePod("demo-1", rolePrimary, true), poolerInstancePod("demo-2", roleReplica, true))
+			reconcilePooler(t, r, basePooler())
+			requireCondition(t, getPooler(t, r), mysqlv1alpha1.PoolerConditionWriterAvailable, metav1.ConditionFalse, tc.reason)
+		})
+	}
+}
+
+func TestPoolerClusterNotFound(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	r := poolerReconciler(t, basePooler())
+
+	reconcilePooler(t, r, basePooler())
+
+	got := getPooler(t, r)
+	requireCondition(t, got, mysqlv1alpha1.PoolerConditionReady, metav1.ConditionFalse, "ClusterNotFound")
+	if len(got.Status.Servers) != 0 {
+		t.Errorf("servers = %+v, want none", got.Status.Servers)
+	}
+
+	// The Cluster appears: the next reconcile replaces ClusterNotFound.
+	if err := r.Create(ctx, poolerTestCluster()); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Create(ctx, poolerInstancePod("demo-1", rolePrimary, true)); err != nil {
+		t.Fatal(err)
+	}
+	reconcilePooler(t, r, basePooler())
+
+	got = getPooler(t, r)
+	cond := requireCondition(t, got, mysqlv1alpha1.PoolerConditionReady, metav1.ConditionFalse, "")
+	if cond.Reason == "ClusterNotFound" {
+		t.Errorf("Ready still ClusterNotFound after the Cluster appeared: %+v", cond)
+	}
+	if len(got.Status.Servers) == 0 {
+		t.Error("servers empty after the Cluster appeared")
+	}
+	if err := r.Get(ctx, types.NamespacedName{Namespace: "default", Name: testPoolerName}, &appsv1.Deployment{}); err != nil {
+		t.Errorf("deployment not created after the Cluster appeared: %v", err)
+	}
+}
+
+func TestPoolerSkippedUsersFromPrimary(t *testing.T) {
+	t.Parallel()
+	const secretHash = "2441243030411E0F5D5E7E5C" //nolint:gosec // a fake hex hash
+	control := &fakePoolerControl{poolerUsers: &user.PoolerUsersResponse{
+		Users: []user.PoolerUser{{Name: "app", Plugin: "caching_sha2_password", AuthenticationStringHex: secretHash}},
+		Skipped: []user.PoolerSkippedUser{
+			{Name: "app2", Host: "10.%", Reason: mysqlv1alpha1.PoolerSkipHostNotWildcard},
+		},
+	}}
+	r := poolerReconciler(t, basePooler(), poolerTestCluster(), poolerInstancePod("demo-1", rolePrimary, true))
+	r.ControlClient = control
+
+	reconcilePooler(t, r, basePooler())
+
+	got := getPooler(t, r)
+	want := []mysqlv1alpha1.PoolerSkippedUser{{Name: "app2", Host: "10.%", Reason: mysqlv1alpha1.PoolerSkipHostNotWildcard}}
+	if !reflect.DeepEqual(got.Status.SkippedUsers, want) {
+		t.Errorf("skippedUsers = %+v, want %+v", got.Status.SkippedUsers, want)
+	}
+	if !reflect.DeepEqual(control.poolerUsersCalls, []string{"demo-1"}) {
+		t.Errorf("ListPoolerUsers calls = %v, want the primary only", control.poolerUsersCalls)
+	}
+	requireCondition(t, got, mysqlv1alpha1.PoolerConditionUsersSynced, metav1.ConditionTrue, "")
+	status, err := json.Marshal(got.Status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(status), secretHash) || strings.Contains(string(status), `"app"`) {
+		t.Errorf("status carries proxied users: %s", status)
+	}
+
+	control.mu.Lock()
+	control.poolerUsersErr = errors.New("instance /pooler/users returned 503 Service Unavailable")
+	control.mu.Unlock()
+	reconcilePooler(t, r, basePooler())
+
+	got = getPooler(t, r)
+	cond := requireCondition(t, got, mysqlv1alpha1.PoolerConditionUsersSynced, metav1.ConditionFalse, "")
+	if !strings.Contains(cond.Message, "503") {
+		t.Errorf("UsersSynced message = %q, want the error", cond.Message)
+	}
+	if !reflect.DeepEqual(got.Status.SkippedUsers, want) {
+		t.Errorf("skippedUsers after a failure = %+v, want the previous list kept", got.Status.SkippedUsers)
+	}
+}
+
+func TestPoolerRoutingAppliedCompare(t *testing.T) {
+	t.Parallel()
+	two := int32(2)
+	p := basePooler()
+	p.Spec.Instances = &two
+	deploy := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: testPoolerName, Namespace: "default"},
+		Status:     appsv1.DeploymentStatus{Replicas: 2, ReadyReplicas: 2},
+	}
+	control := &fakePoolerControl{}
+	r := poolerReconciler(t, p, poolerTestCluster(), deploy,
+		poolerInstancePod("demo-1", rolePrimary, true), poolerInstancePod("demo-2", roleReplica, true),
+		poolerProxyPod("pooler-a", "10.0.0.1", true), poolerProxyPod("pooler-b", "10.0.0.2", true),
+		poolerProxyPod("pooler-c", "10.0.0.3", false))
+	r.ControlClient = control
+
+	reconcilePooler(t, r, p)
+	got := getPooler(t, r)
+	requireCondition(t, got, mysqlv1alpha1.PoolerConditionRoutingApplied, metav1.ConditionFalse, "Pending")
+	requireCondition(t, got, mysqlv1alpha1.PoolerConditionReady, metav1.ConditionFalse, "")
+
+	hash := pooler.RoutingHash(got.Status.Servers, &got.Spec)
+	control.mu.Lock()
+	control.applied = map[string]string{"10.0.0.1": hash, "10.0.0.2": hash}
+	control.mu.Unlock()
+	reconcilePooler(t, r, p)
+
+	got = getPooler(t, r)
+	requireCondition(t, got, mysqlv1alpha1.PoolerConditionRoutingApplied, metav1.ConditionTrue, "")
+	requireCondition(t, got, mysqlv1alpha1.PoolerConditionReady, metav1.ConditionTrue, "")
+	if got.Status.Instances != 2 || got.Status.ReadyInstances != 2 {
+		t.Errorf("instances = %d/%d, want 2/2", got.Status.ReadyInstances, got.Status.Instances)
+	}
+
+	control.mu.Lock()
+	control.applied["10.0.0.2"] = "stale"
+	control.mu.Unlock()
+	reconcilePooler(t, r, p)
+
+	got = getPooler(t, r)
+	cond := requireCondition(t, got, mysqlv1alpha1.PoolerConditionRoutingApplied, metav1.ConditionFalse, "Pending")
+	if !strings.Contains(cond.Message, "pooler-b") || strings.Contains(cond.Message, "pooler-a") ||
+		strings.Contains(cond.Message, "pooler-c") {
+		t.Errorf("RoutingApplied message = %q, want only pooler-b", cond.Message)
+	}
+	requireCondition(t, got, mysqlv1alpha1.PoolerConditionReady, metav1.ConditionFalse, "")
+}
+
+func TestDatabaseUserChangeAnnotatesPoolers(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	same := basePooler()
+	other := basePooler()
+	other.Name = "pooler-other"
+	other.Spec.Cluster.Name = "other"
+	du := &mysqlv1alpha1.DatabaseUser{
+		ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "default"},
+		Spec:       mysqlv1alpha1.DatabaseUserSpec{Cluster: mysqlv1alpha1.LocalObjectReference{Name: scheduledTestCluster}},
+	}
+	r := poolerReconciler(t, same, other, du)
+	if err := r.Get(ctx, client.ObjectKeyFromObject(du), du); err != nil {
+		t.Fatal(err)
+	}
+
+	r.annotatePoolersForDatabaseUser(ctx, du)
+
+	got := &mysqlv1alpha1.Pooler{}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(same), got); err != nil {
+		t.Fatal(err)
+	}
+	if v := got.Annotations[poolerSyncUsersAnnotation]; v == "" || v != du.ResourceVersion {
+		t.Errorf("annotation on the cluster's Pooler = %q, want %q", v, du.ResourceVersion)
+	}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(other), got); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := got.Annotations[poolerSyncUsersAnnotation]; ok {
+		t.Errorf("Pooler of another cluster annotated with %q", v)
+	}
+}
+
+func TestPoolerWatchMaps(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	other := basePooler()
+	other.Name = "pooler-other"
+	other.Spec.Cluster.Name = "other"
+	r := poolerReconciler(t, basePooler(), other)
+	want := []string{testPoolerName}
+
+	names := func(reqs []reconcile.Request) []string {
+		out := make([]string, 0, len(reqs))
+		for _, req := range reqs {
+			out = append(out, req.Name)
+		}
+		return out
+	}
+	if got := names(r.poolersForCluster(ctx, poolerTestCluster())); !reflect.DeepEqual(got, want) {
+		t.Errorf("poolersForCluster = %v, want %v", got, want)
+	}
+	if got := names(r.poolersForPod(ctx, poolerInstancePod("demo-1", rolePrimary, true))); !reflect.DeepEqual(got, want) {
+		t.Errorf("poolersForPod = %v, want %v", got, want)
+	}
+	if got := r.poolersForPod(ctx, poolerProxyPod("pooler-a", "10.0.0.1", true)); len(got) != 0 {
+		t.Errorf("poolersForPod(pod without cluster label) = %v, want none", got)
+	}
+}
+
+func TestHTTPControlClientPoolerApplied(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/applied" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte("abc123\n"))
+	}))
+	t.Cleanup(server.Close)
+	var dialed string
+	c := &HTTPControlClient{}
+	c.dialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dialed = addr
+		var d net.Dialer
+		return d.DialContext(ctx, network, server.Listener.Addr().String())
+	}
+
+	hash, err := c.PoolerApplied(context.Background(), "10.1.2.3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hash != "abc123" || dialed != "10.1.2.3:8081" {
+		t.Errorf("PoolerApplied = %q (dialed %q)", hash, dialed)
+	}
+
+	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(failing.Close)
+	c2 := &HTTPControlClient{}
+	c2.dialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, network, failing.Listener.Addr().String())
+	}
+	if _, err := c2.PoolerApplied(context.Background(), "10.1.2.3"); err == nil {
+		t.Error("PoolerApplied succeeded on a 503")
+	}
+}
