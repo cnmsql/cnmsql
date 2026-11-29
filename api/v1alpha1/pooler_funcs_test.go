@@ -89,11 +89,26 @@ func TestPoolerValidate(t *testing.T) {
 			wantMsg:   "ReadYourWrites is not yet supported",
 		},
 		{
-			name: "consistency with split disabled",
+			name: "split disabled explicitly",
 			mutate: func(p *Pooler) {
-				p.Spec.ReadWriteSplit = &ReadWriteSplitConfiguration{Enabled: false, Consistency: PoolerConsistencyEventual}
+				p.Spec.ReadWriteSplit = &ReadWriteSplitConfiguration{Enabled: false}
+				p.SetDefaults()
+			},
+		},
+		{
+			name: "empty readWriteSplit",
+			mutate: func(p *Pooler) {
+				p.Spec.ReadWriteSplit = &ReadWriteSplitConfiguration{}
+				p.SetDefaults()
+			},
+		},
+		{
+			name: "ReadYourWrites unsupported when disabled",
+			mutate: func(p *Pooler) {
+				p.Spec.ReadWriteSplit = &ReadWriteSplitConfiguration{Consistency: PoolerConsistencyReadYourWrites}
 			},
 			wantField: "spec.readWriteSplit.consistency",
+			wantMsg:   "ReadYourWrites is not yet supported",
 		},
 		{
 			name: "admin parameter",
@@ -168,7 +183,13 @@ func TestPoolerValidateUpdate(t *testing.T) {
 	}
 	changed := validPooler(func(p *Pooler) { p.Spec.Cluster.Name = "other" })
 	errs := changed.ValidateUpdate(old)
-	if len(errs) == 0 || errs[0].Field != "spec.cluster" {
+	found := false
+	for _, e := range errs {
+		if e.Field == "spec.cluster" {
+			found = true
+		}
+	}
+	if !found {
 		t.Fatalf("expected spec.cluster immutable error, got %v", errs)
 	}
 }

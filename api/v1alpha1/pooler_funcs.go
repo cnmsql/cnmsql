@@ -72,10 +72,7 @@ func (p *Pooler) Validate() field.ErrorList {
 
 	if rw := p.Spec.ReadWriteSplit; rw != nil {
 		cPath := specPath.Child("readWriteSplit", "consistency")
-		switch {
-		case !rw.Enabled && rw.Consistency != "":
-			errs = append(errs, field.Invalid(cPath, rw.Consistency, "consistency requires readWriteSplit.enabled"))
-		case rw.Consistency == PoolerConsistencyReadYourWrites:
+		if rw.Consistency == PoolerConsistencyReadYourWrites {
 			errs = append(errs, field.Invalid(cPath, rw.Consistency, "ReadYourWrites is not yet supported"))
 		}
 	}
