@@ -9,7 +9,7 @@ read-your-own-writes in the API but implemented as a follow-up; operator
 upgrades roll pooler pods; `readOnlyPort` toggle. Builder-check calls made
 by the author (maintainer to confirm): three hostgroups with 3307
 replica-only; certificate-bound accounts skipped and `REQUIRE SSL` synced
-with `use_ssl=1`; `clientTLSSecret` for Clusters with their own CA; routing
+with `use_ssl=1`; `clientTLSSecret` for Clusters with their own CA or client CA; routing
 written only by the Pooler controller, with no failover barrier; Poolers
 allowed on replica clusters with an empty writer hostgroup; development on
 upstream `proxysql/proxysql:3.0.13`.
@@ -173,7 +173,9 @@ type PoolerCertificates struct {
 	// ClientTLSSecret is the certificate the pooler presents to the instance
 	// manager and mysqld. It must chain to the Cluster's client CA and carry
 	// CN cnmsql-pooler. Required when the Cluster brings its own CA and the
-	// operator has no Issuer to sign one (webhook-enforced).
+	// operator has no Issuer to sign one, and when the Cluster sets
+	// spec.certificates.clientCASecret, which the operator's Issuer does not
+	// sign with (webhook-enforced).
 	ClientTLSSecret string `json:"clientTLSSecret,omitempty"`
 }
 
@@ -231,7 +233,7 @@ All owned by the Pooler, named after it:
 | Deployment | `<pooler>` | ProxySQL pods (section 3) |
 | Service | `<pooler>` | Port 3306 (`rw`, main listener) and 3307 (`ro`, read-only listener, omitted when `readOnlyPort: false`) → ProxySQL. Admin port never exposed |
 | ServiceAccount, Role, RoleBinding | `<pooler>` | get/watch on this Pooler only |
-| Certificate (cert-manager) | `<pooler>-client` | CN `cnmsql-pooler`, client auth, the Cluster's CA Issuer. Calls the instance manager user route and authenticates ProxySQL→mysqld TLS. Skipped when `spec.certificates.clientTLSSecret` is set; the webhook requires both `clientTLSSecret` (CN `cnmsql-pooler`, chaining to the Cluster's client CA) and `serverTLSSecret` when the Cluster supplies its own CA (no operator Issuer exists, see `ensureCertificates`) |
+| Certificate (cert-manager) | `<pooler>-client` | CN `cnmsql-pooler`, client auth, the Cluster's CA Issuer. Calls the instance manager user route and authenticates ProxySQL→mysqld TLS. Skipped when `spec.certificates.clientTLSSecret` is set; the webhook requires both `clientTLSSecret` (CN `cnmsql-pooler`, chaining to the Cluster's client CA) and `serverTLSSecret` when the Cluster supplies its own CA (no operator Issuer exists, see `ensureCertificates`), and `clientTLSSecret` alone when the Cluster sets `spec.certificates.clientCASecret` (the instances verify client certificates against that CA, which the Issuer does not sign with) |
 | Certificate (cert-manager) | `<pooler>-server` | Client-facing TLS, DNS names of the pooler Service. Skipped when `spec.certificates` provides a Secret |
 | Secret | `<pooler>-admin` | Random ProxySQL admin password, only mounted into the pod |
 | PodDisruptionBudget | `<pooler>` | `maxUnavailable: 1` when `instances > 1` |

@@ -151,3 +151,39 @@ func TestPoolerWebhookRejectsClusterChange(t *testing.T) {
 		t.Fatalf("unexpected message: %s", resp.Result.Message)
 	}
 }
+
+// A Cluster with its own client CA verifies client certificates against that
+// CA, which the operator's <cluster>-ca Issuer does not sign with, so the
+// pooler client certificate must be supplied even though the operator issues
+// the Cluster's other certificates.
+func TestPoolerWebhookRequiresClientTLSSecretWithClusterClientCA(t *testing.T) {
+	cluster := &mysqlv1alpha1.Cluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared", Namespace: "default"},
+		Spec: mysqlv1alpha1.ClusterSpec{Certificates: &mysqlv1alpha1.CertificatesConfiguration{
+			ClientCASecret:       "client-ca",
+			ReplicationTLSSecret: "repl",
+		}},
+	}
+	if !cluster.OperatorIssuesCertificates() {
+		t.Fatal("test setup: the operator should issue certificates for this Cluster")
+	}
+	v := newPoolerValidator(cluster)
+
+	resp := v.Handle(t.Context(), poolerReq(t, "", poolerFor("shared"), nil))
+	if resp.Allowed {
+		t.Fatal("expected denial")
+	}
+	if !strings.Contains(resp.Result.Message, "spec.certificates.clientTLSSecret") ||
+		!strings.Contains(resp.Result.Message, "client-ca") {
+		t.Fatalf("message does not name the field and the client CA: %s", resp.Result.Message)
+	}
+	if strings.Contains(resp.Result.Message, "serverTLSSecret") {
+		t.Fatalf("serverTLSSecret is not required here: %s", resp.Result.Message)
+	}
+
+	p := poolerFor("shared")
+	p.Spec.Certificates = &mysqlv1alpha1.PoolerCertificates{ClientTLSSecret: "c"}
+	if resp := v.Handle(t.Context(), poolerReq(t, "", p, nil)); !resp.Allowed {
+		t.Fatalf("expected allowed, got %s", resp.Result.Message)
+	}
+}

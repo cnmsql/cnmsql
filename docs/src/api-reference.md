@@ -1697,7 +1697,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `serverTLSSecret` _string_ | ServerTLSSecret is the client-facing certificate (tls.crt/tls.key).<br />Required when the operator issues no certificates for the Cluster and<br />so has no Issuer to sign one (webhook-enforced). |  | Optional: \{\} <br /> |
-| `clientTLSSecret` _string_ | ClientTLSSecret is the certificate the pooler presents to the instance<br />manager and mysqld. It must chain to the Cluster's client CA and carry<br />CN cnmsql-pooler. Required when the operator issues no certificates<br />for the Cluster and so has no Issuer to sign one (webhook-enforced). |  | Optional: \{\} <br /> |
+| `clientTLSSecret` _string_ | ClientTLSSecret is the certificate the pooler presents to the instance<br />manager and mysqld. It must chain to the Cluster's client CA and carry<br />CN cnmsql-pooler. Required when the operator issues no certificates<br />for the Cluster and so has no Issuer to sign one, and when the Cluster<br />sets spec.certificates.clientCASecret, which the operator's Issuer<br />does not sign with (webhook-enforced). |  | Optional: \{\} <br /> |
 
 
 #### PoolerList

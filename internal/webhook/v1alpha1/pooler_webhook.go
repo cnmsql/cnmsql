@@ -102,24 +102,46 @@ func (v *PoolerValidator) Handle(ctx context.Context, req admission.Request) adm
 
 // validatePoolerAgainstCluster checks what depends on the Cluster's TLS setup.
 func validatePoolerAgainstCluster(pooler *mysqlv1alpha1.Pooler, cluster *mysqlv1alpha1.Cluster) field.ErrorList {
-	// The operator only runs a CA Issuer for a Cluster it issues certificates
-	// for; without one it cannot sign either of the pooler's certificates.
-	if cluster.OperatorIssuesCertificates() {
-		return nil
-	}
 	var errs field.ErrorList
 	certs := pooler.Spec.Certificates
-	if certs == nil || certs.ClientTLSSecret == "" {
-		errs = append(errs, field.Required(
-			field.NewPath("spec", "certificates", "clientTLSSecret"),
-			"required because the operator issues no certificates for the Cluster and cannot sign the pooler client certificate",
-		))
+	clientMissing := certs == nil || certs.ClientTLSSecret == ""
+	serverMissing := certs == nil || certs.ServerTLSSecret == ""
+	clientPath := field.NewPath("spec", "certificates", "clientTLSSecret")
+
+	// The operator only runs a CA Issuer for a Cluster it issues certificates
+	// for; without one it cannot sign either of the pooler's certificates.
+	if !cluster.OperatorIssuesCertificates() {
+		if clientMissing {
+			errs = append(errs, field.Required(clientPath,
+				"required because the operator issues no certificates for the Cluster and cannot sign the pooler client certificate",
+			))
+		}
+		if serverMissing {
+			errs = append(errs, field.Required(
+				field.NewPath("spec", "certificates", "serverTLSSecret"),
+				"required because the operator issues no certificates for the Cluster and cannot sign the pooler server certificate",
+			))
+		}
+		return errs
 	}
-	if certs == nil || certs.ServerTLSSecret == "" {
-		errs = append(errs, field.Required(
-			field.NewPath("spec", "certificates", "serverTLSSecret"),
-			"required because the operator issues no certificates for the Cluster and cannot sign the pooler server certificate",
-		))
+
+	// The instances verify client certificates against the Cluster's client
+	// CA when it names one; the operator's CA Issuer signs with the server CA,
+	// so a certificate it issued would be rejected.
+	if caSecret := clusterClientCASecret(cluster); caSecret != "" && clientMissing {
+		errs = append(errs, field.Required(clientPath, fmt.Sprintf(
+			"required because the Cluster sets spec.certificates.clientCASecret: the certificate must chain to the client CA in Secret %q and have CN cnmsql-pooler",
+			caSecret,
+		)))
 	}
 	return errs
+}
+
+// clusterClientCASecret returns the Cluster's user-supplied client CA Secret,
+// or "" when it uses the server CA for client certificates.
+func clusterClientCASecret(cluster *mysqlv1alpha1.Cluster) string {
+	if cluster.Spec.Certificates == nil {
+		return ""
+	}
+	return cluster.Spec.Certificates.ClientCASecret
 }

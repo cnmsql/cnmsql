@@ -159,7 +159,9 @@ type PoolerCertificates struct {
 	// ClientTLSSecret is the certificate the pooler presents to the instance
 	// manager and mysqld. It must chain to the Cluster's client CA and carry
 	// CN cnmsql-pooler. Required when the operator issues no certificates
-	// for the Cluster and so has no Issuer to sign one (webhook-enforced).
+	// for the Cluster and so has no Issuer to sign one, and when the Cluster
+	// sets spec.certificates.clientCASecret, which the operator's Issuer
+	// does not sign with (webhook-enforced).
 	// +optional
 	ClientTLSSecret string `json:"clientTLSSecret,omitempty"`
 }

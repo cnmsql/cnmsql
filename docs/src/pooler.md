@@ -83,7 +83,7 @@ All resources are owned by the Pooler and named after it.
 | Deployment | `<pooler>` | The ProxySQL pods. |
 | Service | `<pooler>` | Ports 3306 and 3307. |
 | ServiceAccount, Role, RoleBinding | `<pooler>` | Read access to this Pooler only. |
-| Certificate | `<pooler>-client` | CN `cnmsql-pooler`. Used to call the instance manager and to authenticate to mysqld. Skipped when `spec.certificates.clientTLSSecret` is set. |
+| Certificate | `<pooler>-client` | CN `cnmsql-pooler`. Used to call the instance manager and to authenticate to mysqld. Skipped when `spec.certificates.clientTLSSecret` is set (required when the Cluster sets `clientCASecret`). |
 | Certificate | `<pooler>-server` | Client-facing TLS. Skipped when `spec.certificates.serverTLSSecret` is set. |
 | Secret | `<pooler>-admin` | Random ProxySQL admin password, mounted only into the pods. |
 | PodDisruptionBudget | `<pooler>` | `maxUnavailable: 1`, only when `instances > 1`. |
@@ -271,6 +271,13 @@ spec:
 ```
 
 The webhook rejects a Pooler on such a Cluster if either is missing.
+
+When the Cluster sets `spec.certificates.clientCASecret`, the instances verify
+client certificates against that CA, but the operator's Issuer signs with the
+server CA. You must then provide `clientTLSSecret` with CN `cnmsql-pooler`,
+signed by that client CA. The webhook rejects the Pooler without it. The
+operator can still issue the server certificate.
+
 Both Secrets use `tls.crt` and `tls.key`.
 
 ## Certificate renewal and crashes
