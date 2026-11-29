@@ -345,6 +345,7 @@ func TestValidateUserCertificates(t *testing.T) {
 	caCRT, caKey := testCertificate(t, true)
 	leafCRT, leafKey := testCertificate(t, false)
 	operatorCRT, operatorKey := testCertificateCN(t, false, webserver.OperatorCommonName)
+	poolerCRT, poolerKey := testCertificateCN(t, false, webserver.PoolerCommonName)
 
 	tests := []struct {
 		name      string
@@ -436,6 +437,16 @@ func TestValidateUserCertificates(t *testing.T) {
 			}},
 			certs:     &mysqlv1alpha1.CertificatesConfiguration{ServerTLSSecret: "server-tls"},
 			wantError: "must not use the operator's common name",
+		},
+		{
+			name: "server tls must not carry the pooler common name",
+			secrets: []*corev1.Secret{{
+				ObjectMeta: metav1.ObjectMeta{Name: "server-tls", Namespace: "default"},
+				Type:       corev1.SecretTypeTLS,
+				Data:       map[string][]byte{corev1.TLSCertKey: poolerCRT, corev1.TLSPrivateKeyKey: poolerKey},
+			}},
+			certs:     &mysqlv1alpha1.CertificatesConfiguration{ServerTLSSecret: "server-tls"},
+			wantError: "must not use the pooler's common name",
 		},
 		{
 			name: "client ca is verify only",

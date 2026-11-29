@@ -59,6 +59,7 @@ func main() {
 	var secureMetrics bool
 	var enableHTTP2 bool
 	var operatorImage string
+	var poolerImage string
 	var objectStoreAmbientCredentials bool
 	var extraPlugins []string
 
@@ -256,8 +257,11 @@ func main() {
 				return err
 			}
 			if err := (&controller.PoolerReconciler{
-				Client: mgr.GetClient(),
-				Scheme: mgr.GetScheme(),
+				Client:            mgr.GetClient(),
+				Scheme:            mgr.GetScheme(),
+				Recorder:          mgr.GetEventRecorderFor("pooler-controller"), //nolint:staticcheck
+				OperatorImageName: operatorImage,
+				PoolerImageName:   poolerImage,
 			}).SetupWithManager(mgr); err != nil {
 				setupLog.Error(err, "Failed to create controller", "controller", "pooler")
 				return err
@@ -307,6 +311,9 @@ func main() {
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
 	root.PersistentFlags().StringVar(&operatorImage, "operator-image", "",
 		"Operator image name (used for bootstrap-controller init container)")
+	// Not persistent: only the operator builds Pooler Deployments.
+	root.Flags().StringVar(&poolerImage, "pooler-image", "",
+		"Default ProxySQL image for Poolers that set no spec.imageName (empty: the operator's built-in default)")
 	// Not persistent: only the operator itself builds clients for stores that
 	// Cluster authors choose, the instance subcommands run as the tenant.
 	root.Flags().BoolVar(&objectStoreAmbientCredentials, "object-store-ambient-credentials", false,

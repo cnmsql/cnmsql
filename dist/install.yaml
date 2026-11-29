@@ -13373,6 +13373,18 @@ rules:
   - create
   - patch
 - apiGroups:
+  - apps
+  resources:
+  - deployments
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
   - batch
   resources:
   - jobs
@@ -14014,4 +14026,24 @@ webhooks:
     - UPDATE
     resources:
     - databaseusers
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: cnmsql-webhook-service
+      namespace: cnmsql-system
+      path: /validate-mysql-cnmsql-io-v1alpha1-pooler
+  failurePolicy: Fail
+  name: vpooler-v1alpha1.cnmsql.co
+  rules:
+  - apiGroups:
+    - mysql.cnmsql.co
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - poolers
   sideEffects: None

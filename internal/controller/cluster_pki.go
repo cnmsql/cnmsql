@@ -22,8 +22,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	mysqlv1alpha1 "github.com/cnmsql/cnmsql/api/v1alpha1"
@@ -151,16 +153,33 @@ func (r *ClusterReconciler) ensureCertManagerResource(
 	spec map[string]any,
 	gvk schema.GroupVersionKind,
 ) error {
+	return ensureCertManagerResource(ctx, r.Client, r.Scheme, cluster, labelsFor(cluster, "", ""), name, spec, gvk)
+}
+
+// ensureCertManagerResource creates or updates a cert-manager object (an
+// Issuer or a Certificate) in the owner's namespace, controlled by owner.
+// cert-manager types are handled unstructured so the operator does not depend
+// on its Go module.
+func ensureCertManagerResource(
+	ctx context.Context,
+	c client.Client,
+	scheme *runtime.Scheme,
+	owner client.Object,
+	labels map[string]string,
+	name string,
+	spec map[string]any,
+	gvk schema.GroupVersionKind,
+) error {
 	obj := &unstructured.Unstructured{}
 	obj.SetGroupVersionKind(gvk)
 	obj.SetName(name)
-	obj.SetNamespace(cluster.Namespace)
-	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, obj, func() error {
-		obj.SetLabels(labelsFor(cluster, "", ""))
+	obj.SetNamespace(owner.GetNamespace())
+	_, err := controllerutil.CreateOrUpdate(ctx, c, obj, func() error {
+		obj.SetLabels(labels)
 		if err := unstructured.SetNestedMap(obj.Object, spec, "spec"); err != nil {
 			return err
 		}
-		return controllerutil.SetControllerReference(cluster, obj, r.Scheme)
+		return controllerutil.SetControllerReference(owner, obj, scheme)
 	})
 	return err
 }

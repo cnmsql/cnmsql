@@ -58,6 +58,7 @@ func TestAuthorizeClients(t *testing.T) {
 		{"peer cannot create users", http.MethodPost, "/user/create", peer, http.StatusForbidden},
 		{"peer cannot read status", http.MethodGet, "/status", peer, http.StatusForbidden},
 		{"peer cannot post to the backup route", http.MethodPost, "/cluster/backup", peer, http.StatusForbidden},
+		{"peer cannot list pooler users", http.MethodGet, "/pooler/users", peer, http.StatusForbidden},
 		{"lookalike common name is a peer", http.MethodPost, "/promote", OperatorCommonName + " ", http.StatusForbidden},
 		{"no client certificate", http.MethodGet, "/cluster/backup", "", http.StatusUnauthorized},
 	}

@@ -60,6 +60,11 @@ func (r *ClusterReconciler) validateUserCertificates(ctx context.Context, cluste
 			return fmt.Errorf("user-provided server TLS secret %q must not use the operator's common name %q",
 				certs.ServerTLSSecret, webserver.OperatorCommonName)
 		}
+		// Nor the pooler's: instances would gain the pooler's user route.
+		if leaf.Subject.CommonName == webserver.PoolerCommonName {
+			return fmt.Errorf("user-provided server TLS secret %q must not use the pooler's common name %q",
+				certs.ServerTLSSecret, webserver.PoolerCommonName)
+		}
 	}
 	if certs.ReplicationTLSSecret != "" {
 		leaf, err := r.validateUserTLSSecret(ctx, cluster, certs.ReplicationTLSSecret, "replication TLS")
