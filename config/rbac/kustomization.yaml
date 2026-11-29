@@ -22,6 +22,9 @@ resources:
 # default, aiding admins in cluster management. Those roles are
 # not used by the cnmsql itself. You can comment the following lines
 # if you do not want those helpers be installed with your Project.
+- pooler_admin_role.yaml
+- pooler_editor_role.yaml
+- pooler_viewer_role.yaml
 - logicalrestore_admin_role.yaml
 - logicalrestore_editor_role.yaml
 - logicalrestore_viewer_role.yaml
@@ -43,3 +46,5 @@ resources:
 - cluster_admin_role.yaml
 - cluster_editor_role.yaml
 - cluster_viewer_role.yaml
+
+

@@ -10,6 +10,7 @@ resources:
 - bases/mysql.cnmsql.co_imagecatalogs.yaml
 - bases/mysql.cnmsql.co_clusterimagecatalogs.yaml
 - bases/mysql.cnmsql.co_logicalrestores.yaml
+- bases/mysql.cnmsql.co_poolers.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:

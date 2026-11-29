@@ -97,6 +97,7 @@ rules:
   - mysql.cnmsql.co
   resources:
   - backups
+  - poolers
   verbs:
   - create
   - delete
@@ -113,6 +114,7 @@ rules:
   - databases/finalizers
   - databaseusers/finalizers
   - logicalrestores/finalizers
+  - poolers/finalizers
   verbs:
   - update
 - apiGroups:
@@ -123,6 +125,7 @@ rules:
   - databases/status
   - databaseusers/status
   - logicalrestores/status
+  - poolers/status
   - scheduledbackups/status
   verbs:
   - get

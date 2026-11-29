@@ -251,6 +251,13 @@ func main() {
 				setupLog.Error(err, "Failed to create controller", "controller", "logicalrestore")
 				return err
 			}
+			if err := (&controller.PoolerReconciler{
+				Client: mgr.GetClient(),
+				Scheme: mgr.GetScheme(),
+			}).SetupWithManager(mgr); err != nil {
+				setupLog.Error(err, "Failed to create controller", "controller", "pooler")
+				return err
+			}
 			// +kubebuilder:scaffold:builder
 
 			if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
