@@ -36,7 +36,7 @@ func (r *ClusterReconciler) topologyReconciler(cluster *mysqlv1alpha1.Cluster) t
 		r.instanceControlClient(),
 		r.Recorder,
 		r.OperatorExecutableHash,
-	)
+	).WithAPIReader(r.APIReader)
 }
 
 func topologyFailoverState(observed observedCluster) topology.FailoverState {

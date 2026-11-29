@@ -194,6 +194,50 @@ func TestReconcileFailoverDefersToInFlightSwitchover(t *testing.T) {
 	}
 }
 
+// TestReconcileFailoverConfirmsPastAStaleCluster pins the drain race the cache
+// opens: the drain-switchover pass records targetPrimary, the kubelet stops the
+// primary, and the next pass reads a Cluster from the cache that still lacks
+// targetPrimary. Every guard passes on that copy; the uncached re-read before
+// the fence must catch the handoff and yield instead of failing over on top of
+// it.
+func TestReconcileFailoverConfirmsPastAStaleCluster(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	stored := switchoverCluster()
+	r, recorder := newDrainReconciler(t, stored)
+
+	stale := stored.DeepCopy()
+	stale.Status.TargetPrimary = ""
+	stale.Status.Phase = topology.PhaseReady
+	state := switchoverState()
+	state.Instances[drainPrimary] = topology.FailoverInstance{}
+
+	result, err := r.ReconcileFailover(ctx, stale, topology.FailoverRequest{Instances: 2, Observed: state})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Handled || result.RequeueAfter == 0 {
+		t.Fatalf("result = %+v, want the pass to yield and retry", result)
+	}
+	if stale.Status.TargetPrimary != drainReplica {
+		t.Fatalf("TargetPrimary = %q, want the live status copied over", stale.Status.TargetPrimary)
+	}
+
+	got := &mysqlv1alpha1.Cluster{}
+	if err := r.client.Get(ctx, types.NamespacedName{Namespace: stored.Namespace, Name: stored.Name}, got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != topology.PhaseSwitchover || got.Status.LastFailoverTimestamp != nil {
+		t.Fatalf("phase = %q, lastFailover = %v; want the switchover left alone",
+			got.Status.Phase, got.Status.LastFailoverTimestamp)
+	}
+	select {
+	case ev := <-recorder.Events:
+		t.Fatalf("expected no failover event, got %q", ev)
+	default:
+	}
+}
+
 // TestReconcileFailoverDefersWhenSwitchoverTargetAlreadyPromoted covers the
 // tail of the same window: the target has promoted itself but
 // status.currentPrimary still names the old primary. The switchover path waits

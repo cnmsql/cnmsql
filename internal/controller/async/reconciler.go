@@ -33,6 +33,10 @@ type Reconciler struct {
 	semiSyncControl topology.SemiSyncControl
 	recorder        record.EventRecorder
 	operatorHash    string
+	// apiReader reads past the cache where a stale Cluster would drive a
+	// destructive decision (see confirmFailoverDecision). Nil falls back to
+	// client.
+	apiReader client.Reader
 }
 
 // NewReconciler creates an async topology reconciler.
@@ -50,4 +54,11 @@ func NewReconciler(
 		recorder:        recorder,
 		operatorHash:    operatorHash,
 	}
+}
+
+// WithAPIReader sets the uncached reader the failover path confirms its
+// decision with.
+func (r *Reconciler) WithAPIReader(reader client.Reader) *Reconciler {
+	r.apiReader = reader
+	return r
 }

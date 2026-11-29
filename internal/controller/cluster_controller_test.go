@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	snapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -62,6 +63,9 @@ func testScheme(t *testing.T) *runtime.Scheme {
 		t.Fatal(err)
 	}
 	if err := monitoringv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := snapshotv1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
 	return scheme
@@ -842,6 +846,10 @@ func TestEnsurePodDoesNotRecreateForPrimaryRoleChange(t *testing.T) {
 	}
 }
 
+// A cold volumeSnapshot Backup fences an instance with both the fencing
+// annotation and its own marker. mysqld stopping degrades the Cluster, whose
+// reconcile rewrites the Pod: dropping the marker made the Backup take its own
+// fence for someone else's and abort, leaving the instance fenced.
 func TestEnsurePodPreservesFencingAnnotation(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -855,6 +863,7 @@ func TestEnsurePodPreservesFencingAnnotation(t *testing.T) {
 		t.Fatal(err)
 	}
 	annotations[fencingAnnotation] = routableTrue
+	annotations[snapshotFenceAnnotation] = "cold"
 	existingPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        inst.Name,
@@ -879,6 +888,9 @@ func TestEnsurePodPreservesFencingAnnotation(t *testing.T) {
 	}
 	if got.Annotations[fencingAnnotation] != routableTrue {
 		t.Fatalf("fencing annotation = %q, want true", got.Annotations[fencingAnnotation])
+	}
+	if got.Annotations[snapshotFenceAnnotation] != "cold" {
+		t.Fatalf("snapshot-fence annotation = %q, want the Backup that set the fence", got.Annotations[snapshotFenceAnnotation])
 	}
 }
 
