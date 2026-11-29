@@ -196,6 +196,13 @@ func ReadPassword(fromStdin bool) (string, error) {
 	return string(pw), nil
 }
 
+// IsInteractive reports whether both stdin and stdout are terminals, so an
+// interactive prompt can be shown and answered.
+func IsInteractive() bool {
+	//nolint:gosec // file descriptors always fit in int
+	return term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd()))
+}
+
 // Confirm prompts the user for a yes/no answer on stdin. It returns true only
 // when the user explicitly types y/yes. When skip is true (e.g. a --yes flag),
 // it returns true without prompting.

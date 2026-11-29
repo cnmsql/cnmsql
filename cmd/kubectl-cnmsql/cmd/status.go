@@ -144,7 +144,7 @@ func runStatus(ctx context.Context, clusterName, output string) error {
 		return err
 	}
 
-	live := fetchInstanceStatuses(ctx, env, cluster, pods)
+	live := fetchInstanceStatuses(ctx, env, cluster, pods, statusTimeout)
 
 	if output != "" {
 		services, pdbs := listServicesAndPDBs(ctx, env, cluster)
@@ -191,9 +191,11 @@ func runStatus(ctx context.Context, clusterName, output string) error {
 // fetchInstanceStatuses dials each instance concurrently and collects its T2
 // /status payload. An unreachable instance yields a degraded entry carrying its
 // error; the function never fails because of a per-instance dial failure,
-// mirroring how --watch tolerates per-frame errors.
+// mirroring how --watch tolerates per-frame errors. A positive timeout bounds
+// each instance's dial and fetch.
 func fetchInstanceStatuses(
 	ctx context.Context, env *plugin.Env, cluster *mysqlv1alpha1.Cluster, pods []corev1.Pod,
+	timeout time.Duration,
 ) []instanceStatus {
 	results := make([]instanceStatus, len(pods))
 	var wg sync.WaitGroup
@@ -201,7 +203,7 @@ func fetchInstanceStatuses(
 		wg.Add(1)
 		go func(idx int, pod corev1.Pod) {
 			defer wg.Done()
-			results[idx] = fetchOneInstance(ctx, env, cluster, pod.Name)
+			results[idx] = fetchOneInstance(ctx, env, cluster, pod.Name, timeout)
 		}(i, pods[i])
 	}
 	wg.Wait()
@@ -211,14 +213,15 @@ func fetchInstanceStatuses(
 
 func fetchOneInstance(
 	ctx context.Context, env *plugin.Env, cluster *mysqlv1alpha1.Cluster, instance string,
+	timeout time.Duration,
 ) instanceStatus {
 	dial := statusDialer
 	if dial == nil {
 		dial = env.DialControl
 	}
-	if statusTimeout > 0 {
+	if timeout > 0 {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, statusTimeout)
+		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
 	cc, err := dial(ctx, cluster, instance)

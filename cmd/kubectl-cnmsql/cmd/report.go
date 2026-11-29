@@ -19,23 +19,29 @@ package cmd
 import (
 	"archive/zip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"path"
+	"sort"
+	"strings"
 	"time"
 
+	"charm.land/huh/v2"
 	"github.com/spf13/cobra"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	mysqlv1alpha1 "github.com/cnmsql/cnmsql/api/v1alpha1"
 	"github.com/cnmsql/cnmsql/cmd/kubectl-cnmsql/plugin"
+	"github.com/cnmsql/cnmsql/pkg/management/mysql/webserver"
 )
 
 // operatorNameLabel/value identify the operator's own resources (stamped on the
@@ -64,15 +70,19 @@ func newReportCommand() *cobra.Command {
 func newReportClusterCommand() *cobra.Command {
 	const filePlaceholder = "report_cluster_<name>_<timestamp>.zip"
 	var (
-		file, output string
-		includeLogs  bool
-		logTimeStamp bool
+		file, output  string
+		includeLogs   bool
+		logTimeStamp  bool
+		statusTimeout time.Duration
 	)
 	cmd := &cobra.Command{
 		Use:   "cluster CLUSTER",
-		Short: "Report cluster resources, pods, events, logs (opt-in)",
-		Long:  "Collects combined information on the cluster into a Zip file",
-		Args:  cobra.ExactArgs(1),
+		Short: "Report cluster resources, instance status, events, logs (opt-in)",
+		Long: `Collects combined information on the cluster into a Zip file: the Cluster
+and its related resources, the live /status of each instance manager, and
+optionally the pod logs. An instance that cannot be reached is recorded with
+its error instead of failing the report.`,
+		Args: cobra.ExactArgs(1),
 		ValidArgsFunction: func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 			if len(args) != 0 {
 				return nil, cobra.ShellCompDirectiveNoFileComp
@@ -85,8 +95,9 @@ func newReportClusterCommand() *cobra.Command {
 			if file == filePlaceholder {
 				file = plugin.ReportName("cluster", now, clusterName) + ".zip"
 			}
-			return runReportCluster(cmd.Context(), clusterName,
-				plugin.ReportFormat(output), file, includeLogs, logTimeStamp, now)
+			return runReportCluster(cmd.Context(), clusterName, plugin.ReportFormat(output), file,
+				clusterReportOptions{includeLogs: includeLogs, logTimeStamp: logTimeStamp, statusTimeout: statusTimeout},
+				now)
 		},
 	}
 	cmd.Flags().StringVarP(&file, "file", "f", filePlaceholder, "Output file")
@@ -95,6 +106,8 @@ func newReportClusterCommand() *cobra.Command {
 	cmd.Flags().BoolVarP(&includeLogs, "logs", "l", false, "include pod logs")
 	cmd.Flags().BoolVarP(&logTimeStamp, "timestamps", "t", false,
 		"Prepend human-readable timestamp to each log line")
+	cmd.Flags().DurationVar(&statusTimeout, "timeout", defaultStatusTimeout,
+		"per-instance control API timeout for the /status fetch")
 	return cmd
 }
 
@@ -109,7 +122,7 @@ func newReportOperatorCommand() *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:   "operator",
-		Short: "Report operator deployment, pod, events, logs (opt-in)",
+		Short: "Report operator deployment, pods, CRDs, events, logs (opt-in)",
 		Long:  "Collects combined information on the operator into a Zip file",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -144,6 +157,35 @@ type clusterReport struct {
 	backups   mysqlv1alpha1.BackupList
 	scheduled mysqlv1alpha1.ScheduledBackupList
 	restores  mysqlv1alpha1.LogicalRestoreList
+	instances []reportInstanceStatus
+}
+
+// clusterReportOptions carries the optional parts of `report cluster`.
+type clusterReportOptions struct {
+	includeLogs   bool
+	logTimeStamp  bool
+	statusTimeout time.Duration
+}
+
+// reportInstanceStatus is the per-instance /status entry written into the
+// report. Error is the reason the instance manager could not be queried; an
+// error value does not marshal, so it is carried as a string.
+type reportInstanceStatus struct {
+	Instance string            `json:"instance"`
+	Status   *webserver.Status `json:"status,omitempty"`
+	Error    string            `json:"error,omitempty"`
+}
+
+func toReportInstanceStatuses(statuses []instanceStatus) []reportInstanceStatus {
+	out := make([]reportInstanceStatus, 0, len(statuses))
+	for _, st := range statuses {
+		entry := reportInstanceStatus{Instance: st.Instance, Status: st.Status}
+		if st.Error != nil {
+			entry.Error = st.Error.Error()
+		}
+		out = append(out, entry)
+	}
+	return out
 }
 
 func (cr clusterReport) writeToZip(zipper *zip.Writer, format plugin.ReportFormat, folder string) error {
@@ -171,12 +213,24 @@ func (cr clusterReport) writeToZip(zipper *zip.Writer, format plugin.ReportForma
 			return err
 		}
 	}
+	if len(cr.instances) == 0 {
+		return nil
+	}
+	statusFolder := path.Join(folder, "status")
+	if _, err := zipper.Create(statusFolder + "/"); err != nil {
+		return err
+	}
+	for _, inst := range cr.instances {
+		if err := plugin.AddContentToZip(inst, inst.Instance, statusFolder, format, zipper); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
 func runReportCluster(
 	ctx context.Context, clusterName string, format plugin.ReportFormat,
-	file string, includeLogs, logTimeStamp bool, now time.Time,
+	file string, opts clusterReportOptions, now time.Time,
 ) error {
 	env, err := newEnv()
 	if err != nil {
@@ -214,26 +268,39 @@ func runReportCluster(
 		return fmt.Errorf("could not get events: %w", err)
 	}
 	var backups mysqlv1alpha1.BackupList
-	_ = env.Client.List(ctx, &backups, ns)
+	if err := env.Client.List(ctx, &backups, ns); err != nil {
+		_, _ = fmt.Fprintf(plugin.Out, "WARNING: could not get backups: %v\n", err)
+	}
 	filterBackupsByCluster(&backups, clusterName)
 	var scheduled mysqlv1alpha1.ScheduledBackupList
-	_ = env.Client.List(ctx, &scheduled, ns)
+	if err := env.Client.List(ctx, &scheduled, ns); err != nil {
+		_, _ = fmt.Fprintf(plugin.Out, "WARNING: could not get scheduled backups: %v\n", err)
+	}
 	filterScheduledByCluster(&scheduled, clusterName)
 	var restores mysqlv1alpha1.LogicalRestoreList
-	_ = env.Client.List(ctx, &restores, ns)
+	if err := env.Client.List(ctx, &restores, ns); err != nil {
+		_, _ = fmt.Fprintf(plugin.Out, "WARNING: could not get logical restores: %v\n", err)
+	}
 	filterRestoresByCluster(&restores, clusterName)
+
+	instancePods, err := env.ListPods(ctx, cluster)
+	if err != nil {
+		_, _ = fmt.Fprintf(plugin.Out, "WARNING: could not list instance pods: %v\n", err)
+	}
+	instances := toReportInstanceStatuses(
+		fetchInstanceStatuses(ctx, env, cluster, instancePods, opts.statusTimeout))
 
 	rep := clusterReport{
 		cluster: *cluster, pods: pods, jobs: jobs, pvcs: pvcs,
 		services: services, pdbs: pdbs, events: events, backups: backups, scheduled: scheduled,
-		restores: restores,
+		restores: restores, instances: instances,
 	}
 	sections := []plugin.ZipFileWriter{
 		func(z *zip.Writer, folder string) error { return rep.writeToZip(z, format, folder) },
 	}
-	if includeLogs {
+	if opts.includeLogs {
 		sections = append(sections, func(z *zip.Writer, folder string) error {
-			return streamClusterLogsToZip(ctx, env, clusterName, cluster.Namespace, folder, logTimeStamp, z)
+			return streamClusterLogsToZip(ctx, env, clusterName, cluster.Namespace, folder, opts.logTimeStamp, z)
 		})
 	}
 	if err := plugin.WriteZippedReport(sections, file, plugin.ReportName("cluster", now, clusterName)); err != nil {
@@ -314,6 +381,7 @@ type operatorReport struct {
 	webhookService    corev1.Service
 	validatingWebhook admissionregistrationv1.ValidatingWebhookConfigurationList
 	mutatingWebhook   admissionregistrationv1.MutatingWebhookConfigurationList
+	crds              apiextensionsv1.CustomResourceDefinitionList
 }
 
 func runReportOperator(
@@ -328,7 +396,7 @@ func runReportOperator(
 
 	deployment, err := getOperatorDeployment(ctx, env)
 	if err != nil {
-		return fmt.Errorf("%w; specify the operator namespace with -n", err)
+		return err
 	}
 	ns := deployment.Namespace
 
@@ -336,6 +404,7 @@ func runReportOperator(
 	secrets, configs := collectOperatorConfigurations(ctx, env, ns, secretRedactor, configMapRedactor)
 	events := tryListEvents(ctx, env, ns)
 	webhookSvc, validating, mutating := collectWebhooks(ctx, env, ns, stopRedaction)
+	crds := tryListOperatorCRDs(ctx, env)
 
 	rep := operatorReport{
 		deployment:        deployment,
@@ -346,6 +415,7 @@ func runReportOperator(
 		webhookService:    webhookSvc,
 		validatingWebhook: validating,
 		mutatingWebhook:   mutating,
+		crds:              crds,
 	}
 	sections := []plugin.ZipFileWriter{
 		func(z *zip.Writer, folder string) error { return rep.writeToZip(z, format, folder) },
@@ -393,6 +463,11 @@ func (or operatorReport) writeToZip(zipper *zip.Writer, format plugin.ReportForm
 			return err
 		}
 	}
+	if len(or.crds.Items) > 0 {
+		if err := plugin.AddContentToZip(or.crds, "crds", manifests, format, zipper); err != nil {
+			return err
+		}
+	}
 	if or.webhookService.Name != "" {
 		if err := plugin.AddContentToZip(or.webhookService, "webhook-service", manifests, format, zipper); err != nil {
 			return err
@@ -423,31 +498,79 @@ func configureRedactors(
 
 // errNoOperatorDeployment is returned when no Deployment labeled as the
 // operator is found in the searched namespace(s).
-var errNoOperatorDeployment = fmt.Errorf("could not find the operator deployment")
+var errNoOperatorDeployment = errors.New("could not find the operator deployment")
 
-// getOperatorDeployment finds the operator Deployment. When a namespace is set
-// (the persistent -n flag) it looks there; otherwise it searches all
-// namespaces for a Deployment labeled app.kubernetes.io/name=cnmsql.
+// namespaceFlagSet reports whether -n/--namespace was given on the command
+// line, as opposed to the namespace coming from the kubeconfig context or the
+// "default" fallback.
+var namespaceFlagSet = func() bool {
+	return configFlags.Namespace != nil && *configFlags.Namespace != ""
+}
+
+// getOperatorDeployment finds the operator Deployment, labeled
+// app.kubernetes.io/name=cnmsql. With -n it looks only in that namespace.
+// Otherwise it tries the current namespace first and then searches the whole
+// cluster, asking the user to pick when several operators are installed.
 func getOperatorDeployment(ctx context.Context, env *plugin.Env) (appsv1.Deployment, error) {
 	selector := operatorLabelSelector()
-	if env.Namespace != "" {
-		d, err := env.Clientset.AppsV1().Deployments(env.Namespace).List(ctx, selector)
-		if err != nil {
-			return appsv1.Deployment{}, err
-		}
-		if len(d.Items) > 0 {
-			return d.Items[0], nil
-		}
-		return appsv1.Deployment{}, errNoOperatorDeployment
-	}
-	d, err := env.Clientset.AppsV1().Deployments("").List(ctx, selector)
+	local, err := env.Clientset.AppsV1().Deployments(env.Namespace).List(ctx, selector)
 	if err != nil {
 		return appsv1.Deployment{}, err
 	}
-	if len(d.Items) > 0 {
-		return d.Items[0], nil
+	if len(local.Items) > 0 {
+		return local.Items[0], nil
 	}
-	return appsv1.Deployment{}, errNoOperatorDeployment
+	if namespaceFlagSet() {
+		return appsv1.Deployment{}, fmt.Errorf("%w in namespace %q", errNoOperatorDeployment, env.Namespace)
+	}
+	all, err := env.Clientset.AppsV1().Deployments(metav1.NamespaceAll).List(ctx, selector)
+	if err != nil {
+		return appsv1.Deployment{}, err
+	}
+	switch len(all.Items) {
+	case 0:
+		return appsv1.Deployment{}, fmt.Errorf("%w in any namespace", errNoOperatorDeployment)
+	case 1:
+		return all.Items[0], nil
+	}
+	candidates := all.Items
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].Namespace < candidates[j].Namespace
+	})
+	return selectOperator(candidates)
+}
+
+// selectOperator picks one of several operator Deployments. It is a variable
+// so tests can choose without a terminal.
+var selectOperator = func(candidates []appsv1.Deployment) (appsv1.Deployment, error) {
+	if !plugin.IsInteractive() {
+		return appsv1.Deployment{}, multipleOperatorsError(candidates)
+	}
+	options := make([]huh.Option[int], 0, len(candidates))
+	for i := range candidates {
+		options = append(options, huh.NewOption(candidates[i].Namespace+"/"+candidates[i].Name, i))
+	}
+	var picked int
+	err := huh.NewSelect[int]().
+		Title("Several cnmsql operators are installed. Which one should the report cover?").
+		Options(options...).
+		Value(&picked).
+		Run()
+	if err != nil {
+		return appsv1.Deployment{}, fmt.Errorf("selecting the operator: %w", err)
+	}
+	return candidates[picked], nil
+}
+
+// multipleOperatorsError lists the namespaces holding an operator so a
+// non-interactive caller can rerun with -n.
+func multipleOperatorsError(candidates []appsv1.Deployment) error {
+	namespaces := make([]string, 0, len(candidates))
+	for i := range candidates {
+		namespaces = append(namespaces, candidates[i].Namespace)
+	}
+	return fmt.Errorf("found %d cnmsql operators (in %s); choose one with -n",
+		len(candidates), strings.Join(namespaces, ", "))
 }
 
 func operatorLabelSelector() metav1.ListOptions {
@@ -495,6 +618,26 @@ func collectOperatorConfigurations(
 		_, _ = fmt.Fprintf(plugin.Out, "WARNING: could not get operator configmaps: %v\n", err)
 	}
 	return secrets, configs
+}
+
+// tryListOperatorCRDs returns the CustomResourceDefinitions of the cnmsql API
+// group. Their stored versions and conditions show whether the installed CRDs
+// match the operator release.
+func tryListOperatorCRDs(ctx context.Context, env *plugin.Env) apiextensionsv1.CustomResourceDefinitionList {
+	var all, crds apiextensionsv1.CustomResourceDefinitionList
+	if err := env.Client.List(ctx, &all); err != nil {
+		_, _ = fmt.Fprintf(plugin.Out, "WARNING: could not get CRDs: %v\n", err)
+		return crds
+	}
+	for i := range all.Items {
+		crd := &all.Items[i]
+		if crd.Spec.Group != mysqlv1alpha1.SchemeGroupVersion.Group {
+			continue
+		}
+		crd.ManagedFields = nil
+		crds.Items = append(crds.Items, *crd)
+	}
+	return crds
 }
 
 func tryListEvents(ctx context.Context, env *plugin.Env, ns string) corev1.EventList {

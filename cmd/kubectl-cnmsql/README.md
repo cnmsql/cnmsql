@@ -137,7 +137,11 @@ kubectl cnmsql group status -w
 ### Reports
 
 `report cluster` and `report operator` gather diagnostic manifests (and
-optional pod logs) into a timestamped ZIP file for support:
+optional pod logs) into a timestamped ZIP file for support. `report cluster`
+also saves each instance manager's live `/status` under `status/` (an
+instance that cannot be reached is saved with its error, bounded by
+`--timeout`). `report operator` also saves the cnmsql CRDs, so you can check
+the installed versions against the operator release:
 
 ```sh
 kubectl cnmsql report cluster mydb                # report_cluster_mydb_<ts>.zip
@@ -145,6 +149,11 @@ kubectl cnmsql report cluster mydb -o json -l      # JSON manifests + logs
 kubectl cnmsql report operator                     # report_operator_<ts>.zip
 kubectl cnmsql report operator -S                  # do NOT redact secrets (use with caution)
 ```
+
+`report operator` looks for the operator in the current namespace first. If
+it isn't there and `-n` wasn't given, it searches the whole cluster. When
+several operators are installed, it lets you pick one on a terminal, and
+otherwise exits listing their namespaces so you can rerun with `-n`.
 
 By default secrets and configmaps are redacted (keys kept, values blanked)
 and webhook CA bundles are obfuscated. Use `-S/--stop-redaction` on `report
