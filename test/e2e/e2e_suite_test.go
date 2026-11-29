@@ -146,6 +146,10 @@ func doSuiteSetup() {
 		}
 	}
 
+	// The Pooler specs run ProxySQL pods; load its image next to the instance
+	// images so the pods do not each pull it from the registry.
+	loadInstanceImage(proxysqlImage)
+
 	configureKubectlKubeRC()
 
 	// Disruptive lanes (E2E_SHARED_SETUP=false) skip the shared operator/object store:
