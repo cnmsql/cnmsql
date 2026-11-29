@@ -76,7 +76,7 @@ type PoolerControlClient interface {
 
 // PoolerReconciler reconciles a Pooler object: a ProxySQL Deployment in front
 // of one Cluster, with its Service, identity, certificates and admin Secret
-// (design 045).
+// (design 046).
 type PoolerReconciler struct {
 	client.Client
 	Scheme   *runtime.Scheme
@@ -165,7 +165,7 @@ func (r *PoolerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, err
 	}
 
-	// Routing lags the operator's decision by one watch event (design 045
+	// Routing lags the operator's decision by one watch event (design 046
 	// §4), so it is written before anything that may wait on the network.
 	if err := r.patchPoolerRouting(ctx, pooler, cluster); err != nil {
 		return ctrl.Result{}, fmt.Errorf("update pooler routing: %w", err)

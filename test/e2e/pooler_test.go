@@ -18,7 +18,7 @@ import (
 // the read-only port never reaches the primary, the read/write split sends plain
 // SELECTs to replicas, and a planned switchover is followed by the writer
 // hostgroup with only a short client-visible gap. Clients must use TLS
-// (design/045-pooler.md section 5), so every client call passes
+// (design/046-pooler.md section 5), so every client call passes
 // --ssl-mode=REQUIRED.
 var _ = Describe("Pooler", Ordered, Label("feature"), func() {
 	const (

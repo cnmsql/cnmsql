@@ -596,7 +596,7 @@ func TestHTTPControlClientPoolerApplied(t *testing.T) {
 	}
 }
 
-// Routing follows the operator's decision within one watch event (design 045
+// Routing follows the operator's decision within one watch event (design 046
 // §4): status.servers and WriterAvailable are written before any call to the
 // primary or the pooler pods, which may be slow or failing.
 func TestPoolerRoutingPatchedBeforeControlCalls(t *testing.T) {

@@ -47,7 +47,7 @@ import (
 )
 
 const (
-	// minMajor is the oldest supported ProxySQL major version (design 045 §7).
+	// minMajor is the oldest supported ProxySQL major version (design 046 §7).
 	minMajor = 3
 	// routingRetryDelay spaces retries of a routing apply that failed.
 	routingRetryDelay = 5 * time.Second

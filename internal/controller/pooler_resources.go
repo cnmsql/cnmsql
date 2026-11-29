@@ -39,7 +39,7 @@ import (
 )
 
 // defaultPoolerImage is the ProxySQL image a Pooler runs when neither
-// spec.imageName nor the operator's --pooler-image flag names one (design 045
+// spec.imageName nor the operator's --pooler-image flag names one (design 046
 // section 7). It switches to ghcr.io/cnmsql/cnmsql-proxysql once that exists.
 const defaultPoolerImage = "proxysql/proxysql:3.0.13"
 
