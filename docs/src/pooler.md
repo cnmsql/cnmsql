@@ -307,6 +307,15 @@ version from the admin variable `admin-version` and, if it is lower, the pod
 does not become ready and the `UnsupportedVersion` condition says why.
 ProxySQL 2.7 and earlier cannot read MySQL 9's default password hashes.
 
+## Who may create or edit a Pooler
+
+Treat create and update on `poolers` like edit rights on the Cluster itself,
+or read access to `mysql.user`. Whoever can write a Pooler picks the image its
+pods run (`spec.imageName`), and every pooler pod holds the client certificate
+with CN `cnmsql-pooler`. That certificate can read the password hash of every
+proxied account from the primary. Grant the `pooler-editor-role` only to the
+people you would trust with those hashes.
+
 ## Limitations
 
 - The Cluster must be in the same namespace; external MySQL servers are not
