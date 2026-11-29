@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -57,7 +58,12 @@ const (
 	poolerReasonReady                = "Ready"
 	poolerReasonPodsNotReady         = "PodsNotReady"
 	poolerReasonRoutingNotApplied    = "RoutingPending"
+	poolerReasonUsersNotSynced       = "UsersNotSynced"
 )
+
+// poolerUsersFetchInterval is the least time between two /pooler/users reads
+// for one Pooler, unless its sync-users annotation changed.
+const poolerUsersFetchInterval = 30 * time.Second
 
 // poolerClusterName is the index function of poolerClusterIndex.
 func poolerClusterName(obj client.Object) []string {
@@ -70,10 +76,10 @@ func poolerClusterName(obj client.Object) []string {
 
 // updatePoolerStatus computes the routing table, the skipped users, the pod
 // counts and the conditions, and writes the status when it changed. It reports
-// whether some ready pod has not applied the routing yet.
+// whether some ready pod runs a stale routing (not merely: no pod is ready).
 func (r *PoolerReconciler) updatePoolerStatus(
-	ctx context.Context, p *mysqlv1alpha1.Pooler, cluster *mysqlv1alpha1.Cluster,
-) (routingPending bool, err error) {
+	ctx context.Context, control PoolerControlClient, p *mysqlv1alpha1.Pooler, cluster *mysqlv1alpha1.Cluster,
+) (routingStale bool, err error) {
 	before := p.DeepCopy()
 	status := &p.Status
 
@@ -84,7 +90,7 @@ func (r *PoolerReconciler) updatePoolerStatus(
 	}
 	status.Servers = computePoolerServers(cluster, pods.Items)
 	r.setPoolerCondition(p, writerAvailableCondition(cluster, status.Servers))
-	r.syncSkippedUsers(ctx, p, cluster)
+	r.syncSkippedUsers(ctx, control, p, cluster)
 
 	deploy := &appsv1.Deployment{}
 	err = r.Get(ctx, types.NamespacedName{Namespace: p.Namespace, Name: p.Name}, deploy)
@@ -94,7 +100,7 @@ func (r *PoolerReconciler) updatePoolerStatus(
 	status.Instances = deploy.Status.Replicas
 	status.ReadyInstances = deploy.Status.ReadyReplicas
 
-	routing, err := r.routingAppliedCondition(ctx, p)
+	routing, behind, err := r.routingAppliedCondition(ctx, control, p)
 	if err != nil {
 		return false, err
 	}
@@ -112,6 +118,11 @@ func (r *PoolerReconciler) updatePoolerStatus(
 			Type: mysqlv1alpha1.PoolerConditionReady, Status: metav1.ConditionFalse, Reason: poolerReasonRoutingNotApplied,
 			Message: "Waiting for every ready pooler pod to apply the routing",
 		})
+	case !meta.IsStatusConditionTrue(status.Conditions, mysqlv1alpha1.PoolerConditionUsersSynced):
+		r.setPoolerCondition(p, metav1.Condition{
+			Type: mysqlv1alpha1.PoolerConditionReady, Status: metav1.ConditionFalse, Reason: poolerReasonUsersNotSynced,
+			Message: "The last read of the Cluster's accounts did not succeed",
+		})
 	default:
 		r.setPoolerCondition(p, metav1.Condition{
 			Type: mysqlv1alpha1.PoolerConditionReady, Status: metav1.ConditionTrue, Reason: poolerReasonReady,
@@ -119,11 +130,11 @@ func (r *PoolerReconciler) updatePoolerStatus(
 		})
 	}
 
-	routingPending = routing.Status != metav1.ConditionTrue
+	routingStale = behind > 0
 	if apiequality.Semantic.DeepEqual(before.Status, p.Status) {
-		return routingPending, nil
+		return routingStale, nil
 	}
-	return routingPending, r.Status().Patch(ctx, p, client.MergeFrom(before))
+	return routingStale, r.Status().Patch(ctx, p, client.MergeFrom(before))
 }
 
 // setPoolerCondition sets a condition with the Pooler's generation.
@@ -163,7 +174,14 @@ func writerAvailableCondition(cluster *mysqlv1alpha1.Cluster, servers []mysqlv1a
 // primary, with the operator's identity. The response also carries the
 // proxied users and their password hashes: they are dropped here and never
 // logged, stored or reported. On failure the previous skipped list is kept.
-func (r *PoolerReconciler) syncSkippedUsers(ctx context.Context, p *mysqlv1alpha1.Pooler, cluster *mysqlv1alpha1.Cluster) {
+//
+// It reads at most once per poolerUsersFetchInterval per Pooler (instance Pod
+// events would otherwise hit the primary on every reconcile), except when the
+// sync-users annotation changed since the last read. In between, the status
+// keeps the last result.
+func (r *PoolerReconciler) syncSkippedUsers(
+	ctx context.Context, control PoolerControlClient, p *mysqlv1alpha1.Pooler, cluster *mysqlv1alpha1.Cluster,
+) {
 	primary := cluster.Status.CurrentPrimary
 	if primary == "" {
 		r.setPoolerCondition(p, metav1.Condition{
@@ -172,7 +190,10 @@ func (r *PoolerReconciler) syncSkippedUsers(ctx context.Context, p *mysqlv1alpha
 		})
 		return
 	}
-	resp, err := r.controlClient().ListPoolerUsers(ctx, cluster, primary)
+	if !r.usersFetchDue(p) {
+		return
+	}
+	resp, err := control.ListPoolerUsers(ctx, cluster, primary)
 	if err != nil {
 		r.setPoolerCondition(p, metav1.Condition{
 			Type: mysqlv1alpha1.PoolerConditionUsersSynced, Status: metav1.ConditionFalse,
@@ -199,12 +220,15 @@ func (r *PoolerReconciler) syncSkippedUsers(ctx context.Context, p *mysqlv1alpha
 
 // routingAppliedCondition asks every ready pooler pod which routing it runs
 // and compares it with the hash of status.servers and the spec. A pod that
-// cannot be reached counts as behind.
-func (r *PoolerReconciler) routingAppliedCondition(ctx context.Context, p *mysqlv1alpha1.Pooler) (metav1.Condition, error) {
+// cannot be reached counts as behind. It also returns how many ready pods are
+// behind.
+func (r *PoolerReconciler) routingAppliedCondition(
+	ctx context.Context, control PoolerControlClient, p *mysqlv1alpha1.Pooler,
+) (metav1.Condition, int, error) {
 	cond := metav1.Condition{Type: mysqlv1alpha1.PoolerConditionRoutingApplied}
 	pods := &corev1.PodList{}
 	if err := r.List(ctx, pods, client.InNamespace(p.Namespace), client.MatchingLabels(poolerSelector(p))); err != nil {
-		return cond, err
+		return cond, 0, err
 	}
 	want := pooler.RoutingHash(p.Status.Servers, &p.Spec)
 	ready := 0
@@ -215,7 +239,7 @@ func (r *PoolerReconciler) routingAppliedCondition(ctx context.Context, p *mysql
 			continue
 		}
 		ready++
-		applied, err := r.controlClient().PoolerApplied(ctx, pod.Status.PodIP)
+		applied, err := control.PoolerApplied(ctx, pod.Status.PodIP)
 		if err != nil {
 			logf.FromContext(ctx).V(1).Info("Could not read the applied routing of a pooler pod",
 				"pod", pod.Name, "error", err.Error())
@@ -239,7 +263,25 @@ func (r *PoolerReconciler) routingAppliedCondition(ctx context.Context, p *mysql
 		cond.Reason = poolerReasonRoutingApplied
 		cond.Message = fmt.Sprintf("%d ready pooler pods run the current routing", ready)
 	}
-	return cond, nil
+	return cond, len(behind), nil
+}
+
+// usersFetchDue reports whether the Pooler's skipped users should be read now,
+// and if so records the read.
+func (r *PoolerReconciler) usersFetchDue(p *mysqlv1alpha1.Pooler) bool {
+	annotation := p.Annotations[poolerSyncUsersAnnotation]
+	now := r.clock()
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
+	if last, ok := r.usersFetched[p.UID]; ok && last.annotation == annotation &&
+		now.Sub(last.at) < poolerUsersFetchInterval {
+		return false
+	}
+	if r.usersFetched == nil {
+		r.usersFetched = map[types.UID]poolerUsersFetch{}
+	}
+	r.usersFetched[p.UID] = poolerUsersFetch{pooler: client.ObjectKeyFromObject(p), at: now, annotation: annotation}
+	return true
 }
 
 // poolersOfCluster lists the Poolers in namespace that front cluster.

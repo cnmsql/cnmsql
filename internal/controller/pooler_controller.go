@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
@@ -51,8 +52,8 @@ const (
 	// poolerResyncInterval re-reads the skipped users and the pods' applied
 	// routing besides the watches.
 	poolerResyncInterval = 30 * time.Second
-	// poolerPendingResyncInterval is used while a ready pod has not applied
-	// the routing yet: pods report it over HTTP, which no watch sees.
+	// poolerPendingResyncInterval is used while a ready pod runs a stale
+	// routing: pods report it over HTTP, which no watch sees.
 	poolerPendingResyncInterval = 5 * time.Second
 )
 
@@ -89,6 +90,25 @@ type PoolerReconciler struct {
 	// podMonitorAvailable records whether the Prometheus Operator PodMonitor
 	// CRD is installed; detected once in SetupWithManager.
 	podMonitorAvailable bool
+
+	// now replaces time.Now in tests.
+	now func() time.Time
+
+	// stateMu guards the in-memory throttles below, which bound how often a
+	// reconcile reaches the primary.
+	stateMu sync.Mutex
+	// usersFetched is the last /pooler/users fetch per Pooler UID.
+	usersFetched map[types.UID]poolerUsersFetch
+	// monitorChecked is the last monitor account existence check per Cluster UID.
+	monitorChecked map[types.UID]time.Time
+}
+
+// poolerUsersFetch is when the skipped users of a Pooler were last fetched,
+// and the sync-users annotation at that time.
+type poolerUsersFetch struct {
+	pooler     types.NamespacedName
+	at         time.Time
+	annotation string
 }
 
 // +kubebuilder:rbac:groups=mysql.cnmsql.co,resources=poolers,verbs=get;list;watch;create;update;patch;delete
@@ -110,9 +130,13 @@ func (r *PoolerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 
 	pooler := &mysqlv1alpha1.Pooler{}
 	if err := r.Get(ctx, req.NamespacedName, pooler); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.forgetPooler(req.NamespacedName)
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if !pooler.DeletionTimestamp.IsZero() {
+		r.forgetPooler(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
 	// Objects read from the API server carry the CRD defaults already; this
@@ -130,6 +154,8 @@ func (r *PoolerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, err
 	}
 
+	control := r.controlClient()
+	monitorSecretCreated := false
 	steps := []struct {
 		name string
 		run  func() error
@@ -137,7 +163,10 @@ func (r *PoolerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		{"RBAC", func() error { return r.ensurePoolerRBAC(ctx, pooler) }},
 		{"admin Secret", func() error { return r.ensurePoolerAdminSecret(ctx, pooler) }},
 		// The Deployment mounts the monitor Secret, so it exists first.
-		{"monitor Secret", func() error { return r.ensurePoolerMonitorSecret(ctx, cluster) }},
+		{"monitor Secret", func() (err error) {
+			monitorSecretCreated, err = r.ensurePoolerMonitorSecret(ctx, cluster)
+			return err
+		}},
 		{"Certificates", func() error { return r.ensurePoolerCertificates(ctx, pooler, cluster) }},
 		{"Deployment", func() error { return r.ensurePoolerDeployment(ctx, pooler, cluster) }},
 		{"Service", func() error { return r.ensurePoolerService(ctx, pooler) }},
@@ -152,25 +181,48 @@ func (r *PoolerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 
 	// The monitor account only matters to ProxySQL's health checks; a primary
 	// that cannot be reached now must not hold back the status.
-	if err := r.reconcilePoolerMonitorAccount(ctx, cluster); err != nil {
+	if err := r.reconcilePoolerMonitorAccount(ctx, control, cluster, monitorSecretCreated); err != nil {
 		log.Info("Could not reconcile the pooler monitor account", "error", err.Error())
 	}
 
-	routingPending, err := r.updatePoolerStatus(ctx, pooler, cluster)
+	// A ready pod behind on routing catches up within seconds; poll it sooner.
+	// No ready pod at all (e.g. crashlooping) waits for the Deployment watch.
+	routingStale, err := r.updatePoolerStatus(ctx, control, pooler, cluster)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("update pooler status: %w", err)
 	}
-	if routingPending {
+	if routingStale {
 		return ctrl.Result{RequeueAfter: poolerPendingResyncInterval}, nil
 	}
 	return ctrl.Result{RequeueAfter: poolerResyncInterval}, nil
 }
 
+// controlClient returns the configured client, or a new HTTPControlClient
+// when none is (SetupWithManager always sets one). It never writes the field,
+// so concurrent reconciles do not race on it.
 func (r *PoolerReconciler) controlClient() PoolerControlClient {
-	if r.ControlClient == nil {
-		r.ControlClient = &HTTPControlClient{Client: r.Client}
+	if r.ControlClient != nil {
+		return r.ControlClient
 	}
-	return r.ControlClient
+	return &HTTPControlClient{Client: r.Client}
+}
+
+func (r *PoolerReconciler) clock() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
+}
+
+// forgetPooler drops the in-memory state of a deleted Pooler.
+func (r *PoolerReconciler) forgetPooler(key types.NamespacedName) {
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
+	for uid, f := range r.usersFetched {
+		if f.pooler == key {
+			delete(r.usersFetched, uid)
+		}
+	}
 }
 
 // markClusterNotFound reports a missing Cluster and drops the routing table so

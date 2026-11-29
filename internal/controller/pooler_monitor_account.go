@@ -21,6 +21,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -47,29 +48,42 @@ const (
 	// of the password last applied on the primary, so a steady state sends no
 	// SQL and a password edited by hand is applied again.
 	poolerMonitorAppliedAnnotation = "mysql.cnmsql.co/pooler-monitor-applied"
+
+	// poolerMonitorEnabledKey in the monitor Secret is "true" while the account
+	// is known to exist on the primary with the Secret's password, "false"
+	// otherwise (e.g. on a replica cluster). The in-pod manager reads it.
+	poolerMonitorEnabledKey = "enabled"
+	poolerMonitorEnabled    = "true"
+	poolerMonitorDisabled   = "false"
+
+	// poolerMonitorCheckInterval bounds how often the account's existence is
+	// checked on the primary once it is applied.
+	poolerMonitorCheckInterval = 10 * time.Minute
 )
 
 // ensurePoolerMonitorSecret creates the <cluster>-pooler-monitor Secret with a
-// random password if it is missing. It is owned by the Cluster, so every
-// Pooler of the Cluster shares it and it outlives any one Pooler. Reconcile
-// never rotates it.
-func (r *PoolerReconciler) ensurePoolerMonitorSecret(ctx context.Context, cluster *mysqlv1alpha1.Cluster) error {
+// random password if it is missing, and reports whether it did. It is owned by
+// the Cluster, so every Pooler of the Cluster shares it and it outlives any one
+// Pooler. Reconcile never rotates it. It starts with enabled "false": the
+// account is not known to exist until reconcilePoolerMonitorAccount applies it.
+func (r *PoolerReconciler) ensurePoolerMonitorSecret(ctx context.Context, cluster *mysqlv1alpha1.Cluster) (bool, error) {
 	secret := &corev1.Secret{}
 	key := types.NamespacedName{Namespace: cluster.Namespace, Name: poolerMonitorSecretName(cluster)}
 	err := r.Get(ctx, key, secret)
 	if err == nil && len(secret.Data[corev1.BasicAuthPasswordKey]) > 0 {
-		return nil
+		return false, nil
 	}
 	if err != nil && !apierrors.IsNotFound(err) {
-		return err
+		return false, err
 	}
 	password, genErr := randomPassword()
 	if genErr != nil {
-		return genErr
+		return false, genErr
 	}
 	data := map[string][]byte{
 		corev1.BasicAuthUsernameKey: []byte(poolerMonitorUser),
 		corev1.BasicAuthPasswordKey: []byte(password),
+		poolerMonitorEnabledKey:     []byte(poolerMonitorDisabled),
 	}
 	if apierrors.IsNotFound(err) {
 		secret = &corev1.Secret{
@@ -78,44 +92,60 @@ func (r *PoolerReconciler) ensurePoolerMonitorSecret(ctx context.Context, cluste
 			Data:       data,
 		}
 		if err := controllerutil.SetControllerReference(cluster, secret, r.Scheme); err != nil {
-			return err
+			return false, err
 		}
-		return r.Create(ctx, secret)
+		return true, r.Create(ctx, secret)
 	}
 	before := secret.DeepCopy()
 	secret.Data = data
-	return r.Patch(ctx, secret, client.MergeFrom(before))
+	return true, r.Patch(ctx, secret, client.MergeFrom(before))
 }
 
 // reconcilePoolerMonitorAccount makes sure cnmsql_pooler_monitor@'%' exists on
-// the primary, with no grants and the password in the monitor Secret. Like
-// the dump account it goes through the instance manager's user API and
-// reaches replicas through replication. It only writes when the account is
-// missing or the Secret's password was never applied.
+// the primary, with no grants and the password in the monitor Secret, and
+// keeps the Secret's enabled key saying whether it does. Like the dump account
+// it goes through the instance manager's user API and reaches replicas through
+// replication.
+//
+// While the Secret's password is the one last applied and it says enabled, the
+// existence check (ListUsers) runs at most every poolerMonitorCheckInterval per
+// Cluster, and no SQL is sent in between. A freshly created Secret is always
+// checked.
 //
 // A replica cluster's primary is read-only and gets its accounts from the
-// source, so nothing is applied there.
-func (r *PoolerReconciler) reconcilePoolerMonitorAccount(ctx context.Context, cluster *mysqlv1alpha1.Cluster) error {
-	primary := cluster.Status.CurrentPrimary
-	if primary == "" || switchoverInProgress(cluster) || cluster.IsReplica() {
-		return nil
-	}
+// source, so the account cannot be applied there: the Secret says enabled
+// "false" until the Cluster is promoted.
+func (r *PoolerReconciler) reconcilePoolerMonitorAccount(
+	ctx context.Context, control PoolerControlClient, cluster *mysqlv1alpha1.Cluster, secretCreated bool,
+) error {
 	secret := &corev1.Secret{}
 	key := types.NamespacedName{Namespace: cluster.Namespace, Name: poolerMonitorSecretName(cluster)}
 	if err := r.Get(ctx, key, secret); err != nil {
 		return err
+	}
+	if cluster.IsReplica() {
+		return r.setPoolerMonitorSecretState(ctx, secret, poolerMonitorDisabled, "")
+	}
+	primary := cluster.Status.CurrentPrimary
+	if primary == "" || switchoverInProgress(cluster) {
+		return nil
 	}
 	password := string(secret.Data[corev1.BasicAuthPasswordKey])
 	if password == "" {
 		return fmt.Errorf("secret %s has no password", key.Name)
 	}
 	fingerprint := passwordFingerprint(password)
+	applied := secret.Annotations[poolerMonitorAppliedAnnotation] == fingerprint &&
+		string(secret.Data[poolerMonitorEnabledKey]) == poolerMonitorEnabled
+	if applied && !secretCreated && !r.monitorCheckDue(cluster.UID) {
+		return nil
+	}
 
-	control := r.controlClient()
 	users, err := control.ListUsers(ctx, cluster, primary)
 	if err != nil {
 		return fmt.Errorf("list users on %s: %w", primary, err)
 	}
+	r.markMonitorChecked(cluster.UID)
 	exists := false
 	for _, u := range users.Users {
 		if u.Name == poolerMonitorUser && u.Host == poolerMonitorHost {
@@ -123,38 +153,76 @@ func (r *PoolerReconciler) reconcilePoolerMonitorAccount(ctx context.Context, cl
 			break
 		}
 	}
-	if exists && secret.Annotations[poolerMonitorAppliedAnnotation] == fingerprint {
+	if exists && applied {
 		return nil
 	}
-
-	// CREATE USER IF NOT EXISTS leaves an existing account alone, so the
-	// ALTER after it is what sets the password in every case.
-	if err := control.CreateUser(ctx, cluster, primary, user.CreateUserRequest{
-		Name:       poolerMonitorUser,
-		Host:       poolerMonitorHost,
-		Password:   password,
-		RequireTLS: requireTLSNone,
-	}); err != nil {
-		return fmt.Errorf("create %s on %s: %w", poolerMonitorUser, primary, err)
+	if !exists || secret.Annotations[poolerMonitorAppliedAnnotation] != fingerprint {
+		// CREATE USER IF NOT EXISTS leaves an existing account alone, so the
+		// ALTER after it is what sets the password in every case.
+		if err := control.CreateUser(ctx, cluster, primary, user.CreateUserRequest{
+			Name:       poolerMonitorUser,
+			Host:       poolerMonitorHost,
+			Password:   password,
+			RequireTLS: requireTLSNone,
+		}); err != nil {
+			return fmt.Errorf("create %s on %s: %w", poolerMonitorUser, primary, err)
+		}
+		if err := control.AlterUser(ctx, cluster, primary, user.AlterUserRequest{
+			Name:     poolerMonitorUser,
+			Host:     poolerMonitorHost,
+			Password: &password,
+		}); err != nil {
+			return fmt.Errorf("alter %s on %s: %w", poolerMonitorUser, primary, err)
+		}
+		logf.FromContext(ctx).Info("Applied the pooler monitor account", "primary", primary)
 	}
-	if err := control.AlterUser(ctx, cluster, primary, user.AlterUserRequest{
-		Name:     poolerMonitorUser,
-		Host:     poolerMonitorHost,
-		Password: &password,
-	}); err != nil {
-		return fmt.Errorf("alter %s on %s: %w", poolerMonitorUser, primary, err)
-	}
+	return r.setPoolerMonitorSecretState(ctx, secret, poolerMonitorEnabled, fingerprint)
+}
 
+// setPoolerMonitorSecretState writes the enabled key and the applied
+// annotation (removed when fingerprint is empty: an account replicated from a
+// source cluster may hold another password, so a promotion re-applies it). It
+// skips the write when nothing changes.
+func (r *PoolerReconciler) setPoolerMonitorSecretState(
+	ctx context.Context, secret *corev1.Secret, enabled, fingerprint string,
+) error {
+	current, annotated := secret.Annotations[poolerMonitorAppliedAnnotation]
+	if string(secret.Data[poolerMonitorEnabledKey]) == enabled &&
+		((fingerprint == "" && !annotated) || (fingerprint != "" && current == fingerprint)) {
+		return nil
+	}
 	before := secret.DeepCopy()
-	if secret.Annotations == nil {
-		secret.Annotations = map[string]string{}
+	if secret.Data == nil {
+		secret.Data = map[string][]byte{}
 	}
-	secret.Annotations[poolerMonitorAppliedAnnotation] = fingerprint
-	if err := r.Patch(ctx, secret, client.MergeFrom(before)); err != nil {
-		return err
+	secret.Data[poolerMonitorEnabledKey] = []byte(enabled)
+	if fingerprint == "" {
+		delete(secret.Annotations, poolerMonitorAppliedAnnotation)
+	} else {
+		if secret.Annotations == nil {
+			secret.Annotations = map[string]string{}
+		}
+		secret.Annotations[poolerMonitorAppliedAnnotation] = fingerprint
 	}
-	logf.FromContext(ctx).Info("Applied the pooler monitor account", "primary", primary)
-	return nil
+	return r.Patch(ctx, secret, client.MergeFrom(before))
+}
+
+// monitorCheckDue reports whether the Cluster's monitor account has not been
+// checked within poolerMonitorCheckInterval.
+func (r *PoolerReconciler) monitorCheckDue(cluster types.UID) bool {
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
+	last, ok := r.monitorChecked[cluster]
+	return !ok || r.clock().Sub(last) >= poolerMonitorCheckInterval
+}
+
+func (r *PoolerReconciler) markMonitorChecked(cluster types.UID) {
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
+	if r.monitorChecked == nil {
+		r.monitorChecked = map[types.UID]time.Time{}
+	}
+	r.monitorChecked[cluster] = r.clock()
 }
 
 // passwordFingerprint identifies a password without revealing it. It is only

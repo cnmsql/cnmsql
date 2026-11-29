@@ -27,12 +27,14 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -46,9 +48,10 @@ import (
 type fakePoolerControl struct {
 	mu sync.Mutex
 
-	users   []user.UserInfo
-	created []user.CreateUserRequest
-	altered []user.AlterUserRequest
+	users          []user.UserInfo
+	listUsersCalls int
+	created        []user.CreateUserRequest
+	altered        []user.AlterUserRequest
 
 	poolerUsers      *user.PoolerUsersResponse
 	poolerUsersErr   error
@@ -80,6 +83,7 @@ func (f *fakePoolerControl) ListPoolerUsers(_ context.Context, _ *mysqlv1alpha1.
 func (f *fakePoolerControl) ListUsers(context.Context, *mysqlv1alpha1.Cluster, string) (*user.ListUsersResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.listUsersCalls++
 	return &user.ListUsersResponse{Users: append([]user.UserInfo(nil), f.users...)}, nil
 }
 
@@ -105,6 +109,30 @@ func (f *fakePoolerControl) PoolerApplied(_ context.Context, podIP string) (stri
 		return hash, nil
 	}
 	return "", errors.New("connection refused")
+}
+
+// testClock is a settable clock for the reconciler's throttles.
+type testClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newTestClock(r *PoolerReconciler) *testClock {
+	c := &testClock{now: time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)}
+	r.now = c.Now
+	return c
+}
+
+func (c *testClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *testClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
 }
 
 // poolerTestCluster is the demo Cluster with demo-1 as its primary.
@@ -266,6 +294,7 @@ func TestPoolerSkippedUsersFromPrimary(t *testing.T) {
 	}}
 	r := poolerReconciler(t, basePooler(), poolerTestCluster(), poolerInstancePod("demo-1", rolePrimary, true))
 	r.ControlClient = control
+	clock := newTestClock(r)
 
 	reconcilePooler(t, r, basePooler())
 
@@ -289,6 +318,7 @@ func TestPoolerSkippedUsersFromPrimary(t *testing.T) {
 	control.mu.Lock()
 	control.poolerUsersErr = errors.New("instance /pooler/users returned 503 Service Unavailable")
 	control.mu.Unlock()
+	clock.Advance(poolerUsersFetchInterval)
 	reconcilePooler(t, r, basePooler())
 
 	got = getPooler(t, r)
@@ -316,6 +346,7 @@ func TestPoolerRoutingAppliedCompare(t *testing.T) {
 		poolerProxyPod("pooler-a", "10.0.0.1", true), poolerProxyPod("pooler-b", "10.0.0.2", true),
 		poolerProxyPod("pooler-c", "10.0.0.3", false))
 	r.ControlClient = control
+	clock := newTestClock(r)
 
 	reconcilePooler(t, r, p)
 	got := getPooler(t, r)
@@ -347,6 +378,103 @@ func TestPoolerRoutingAppliedCompare(t *testing.T) {
 		t.Errorf("RoutingApplied message = %q, want only pooler-b", cond.Message)
 	}
 	requireCondition(t, got, mysqlv1alpha1.PoolerConditionReady, metav1.ConditionFalse, "")
+
+	// Routing caught up, but the accounts could not be read: not Ready.
+	control.mu.Lock()
+	control.applied["10.0.0.2"] = hash
+	control.poolerUsersErr = errors.New("instance /pooler/users returned 503 Service Unavailable")
+	control.mu.Unlock()
+	clock.Advance(poolerUsersFetchInterval)
+	reconcilePooler(t, r, p)
+
+	got = getPooler(t, r)
+	requireCondition(t, got, mysqlv1alpha1.PoolerConditionRoutingApplied, metav1.ConditionTrue, "")
+	requireCondition(t, got, mysqlv1alpha1.PoolerConditionReady, metav1.ConditionFalse, "UsersNotSynced")
+}
+
+func TestPoolerSkippedUsersThrottled(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	control := &fakePoolerControl{}
+	r := poolerReconciler(t, basePooler(), poolerTestCluster(), poolerInstancePod("demo-1", rolePrimary, true))
+	r.ControlClient = control
+	clock := newTestClock(r)
+	calls := func() int {
+		control.mu.Lock()
+		defer control.mu.Unlock()
+		return len(control.poolerUsersCalls)
+	}
+
+	reconcilePooler(t, r, basePooler())
+	reconcilePooler(t, r, basePooler())
+	if got := calls(); got != 1 {
+		t.Fatalf("ListPoolerUsers calls after two quick reconciles = %d, want 1", got)
+	}
+
+	// A DatabaseUser change bumps the annotation: read again at once.
+	p := getPooler(t, r)
+	p.Annotations = map[string]string{poolerSyncUsersAnnotation: "123"}
+	if err := r.Update(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	reconcilePooler(t, r, basePooler())
+	if got := calls(); got != 2 {
+		t.Fatalf("ListPoolerUsers calls after an annotation change = %d, want 2", got)
+	}
+	reconcilePooler(t, r, basePooler())
+	if got := calls(); got != 2 {
+		t.Fatalf("ListPoolerUsers calls after an unchanged reconcile = %d, want 2", got)
+	}
+
+	clock.Advance(poolerUsersFetchInterval)
+	reconcilePooler(t, r, basePooler())
+	if got := calls(); got != 3 {
+		t.Fatalf("ListPoolerUsers calls after the interval = %d, want 3", got)
+	}
+}
+
+func TestPoolerRequeueOnlyForStaleReadyPods(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	control := &fakePoolerControl{}
+	// pooler-a is not ready (crashlooping): no fast requeue.
+	r := poolerReconciler(t, basePooler(), poolerTestCluster(), poolerInstancePod("demo-1", rolePrimary, true),
+		poolerProxyPod("pooler-a", "10.0.0.1", false))
+	r.ControlClient = control
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: testPoolerName}}
+	requeue := func() time.Duration {
+		t.Helper()
+		res, err := r.Reconcile(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.RequeueAfter
+	}
+
+	if got := requeue(); got != poolerResyncInterval {
+		t.Errorf("requeue with no ready pod = %v, want %v", got, poolerResyncInterval)
+	}
+
+	// A ready pod running a stale routing: poll it soon.
+	pod := &corev1.Pod{}
+	if err := r.Get(ctx, types.NamespacedName{Namespace: "default", Name: "pooler-a"}, pod); err != nil {
+		t.Fatal(err)
+	}
+	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	if err := r.Status().Update(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	if got := requeue(); got != poolerPendingResyncInterval {
+		t.Errorf("requeue with a stale ready pod = %v, want %v", got, poolerPendingResyncInterval)
+	}
+
+	got := getPooler(t, r)
+	control.mu.Lock()
+	control.applied = map[string]string{"10.0.0.1": pooler.RoutingHash(got.Status.Servers, &got.Spec)}
+	control.mu.Unlock()
+	if got := requeue(); got != poolerResyncInterval {
+		t.Errorf("requeue with every ready pod applied = %v, want %v", got, poolerResyncInterval)
+	}
 }
 
 func TestDatabaseUserChangeAnnotatesPoolers(t *testing.T) {
