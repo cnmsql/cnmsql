@@ -299,6 +299,12 @@ func (r *BackupReconciler) continueVolumeSnapshot(
 		elapsed = time.Since(backup.Status.StartedAt.Time)
 	}
 	if snapshotProgressReason(backup) == reasonSnapshotProvisioned {
+		// The finalize step released the source before recording Provisioned,
+		// but the finalizer drop that follows can lose a conflict; nothing
+		// else retries it, so every pass from here on does.
+		if _, err := r.setSnapshotReleaseFinalizer(ctx, backup, false); err != nil {
+			return ctrl.Result{}, err
+		}
 		return r.awaitSnapshotReady(ctx, backup, cluster, snap, cfg, elapsed)
 	}
 
@@ -840,6 +846,23 @@ func (r *BackupReconciler) setSnapshotReleaseFinalizer(ctx context.Context, back
 	}
 	backup.Finalizers = latest.Finalizers
 	return want, nil
+}
+
+// dropTerminalSnapshotRelease drops the release finalizer a terminal
+// volumeSnapshot Backup still carries. The step machine releases the source
+// before writing a terminal phase, but the finalizer drop that follows can
+// lose a conflict and nothing else retries it. Clearing a cold fence again is
+// idempotent and covers a Backup failed outside the step machine; an online
+// hold lapses by itself at its lock timeout.
+func (r *BackupReconciler) dropTerminalSnapshotRelease(ctx context.Context, backup *mysqlv1alpha1.Backup) error {
+	if !backup.IsVolumeSnapshot() || !controllerutil.ContainsFinalizer(backup, snapshotReleaseFinalizer) {
+		return nil
+	}
+	if err := r.releaseSnapshotSource(ctx, backup, nil); err != nil {
+		return err
+	}
+	_, err := r.setSnapshotReleaseFinalizer(ctx, backup, false)
+	return err
 }
 
 // reconcileSnapshotRelease releases the source of a volumeSnapshot Backup

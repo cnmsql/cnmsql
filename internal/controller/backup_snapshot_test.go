@@ -33,8 +33,10 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	mysqlv1alpha1 "github.com/cnmsql/cnmsql/api/v1alpha1"
@@ -565,6 +567,95 @@ func TestVolumeSnapshotPrepareFailureFailsTheBackup(t *testing.T) {
 	if !strings.Contains(getSnapshotBackup(t, r, backup.Name).Status.Error, "another backup") {
 		t.Fatalf("error = %q", getSnapshotBackup(t, r, backup.Name).Status.Error)
 	}
+}
+
+// newConflictingSnapshotReconciler is newSnapshotReconciler whose next
+// metadata Patch of a Backup fails with a conflict while *armed is true, as an
+// optimistic-lock patch from a stale cache read does.
+func newConflictingSnapshotReconciler(
+	t *testing.T, snapshots *fakeSnapshotClient, armed *bool, objs ...client.Object,
+) *BackupReconciler {
+	t.Helper()
+	scheme := testScheme(t)
+	return &BackupReconciler{
+		Client: fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithStatusSubresource(&mysqlv1alpha1.Backup{}).
+			WithRESTMapper(testrestmapper.TestOnlyStaticRESTMapper(scheme)).
+			WithObjects(objs...).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if _, ok := obj.(*mysqlv1alpha1.Backup); ok && *armed {
+						*armed = false
+						return apierrors.NewConflict(mysqlv1alpha1.GroupVersion.WithResource("backups").GroupResource(),
+							obj.GetName(), fmt.Errorf("the object has been modified"))
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+			}).
+			Build(),
+		Scheme:         scheme,
+		SnapshotClient: snapshots,
+	}
+}
+
+func TestVolumeSnapshotRetriesAReleaseFinalizerDropThatConflicted(t *testing.T) {
+	t.Parallel()
+	snapshots := &fakeSnapshotClient{anchor: webserver.SnapshotAnchor{AnchorGTID: "uuid:1-3"}}
+	backup := snapshotBackup()
+	armed := false
+	r := newConflictingSnapshotReconciler(t, snapshots, &armed,
+		append(snapshotVolumeObjects(), snapshotCluster(), backup, readyReplicaPod())...)
+	reconcileBackup(t, r, backup)
+	reconcileBackup(t, r, backup)
+
+	// The cut is recorded, but the finalizer drop after it loses a conflict.
+	provisionSnapshot(t, r, backup.Name, false)
+	armed = true
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: backup.Namespace, Name: backup.Name}}
+	if _, err := r.Reconcile(context.Background(), req); !apierrors.IsConflict(err) {
+		t.Fatalf("reconcile error = %v, want the injected conflict", err)
+	}
+	if !controllerutil.ContainsFinalizer(getSnapshotBackup(t, r, backup.Name), snapshotReleaseFinalizer) {
+		t.Fatal("the conflict was not injected on the finalizer drop")
+	}
+
+	// The next pass, already past the release, drops it.
+	reconcileBackup(t, r, backup)
+	if controllerutil.ContainsFinalizer(getSnapshotBackup(t, r, backup.Name), snapshotReleaseFinalizer) {
+		t.Fatal("a released Backup kept the release finalizer")
+	}
+	provisionSnapshot(t, r, backup.Name, true)
+	reconcileBackup(t, r, backup)
+	expectCompletedSnapshot(t, r, backup.Name)
+	if len(snapshots.ends) != 1 {
+		t.Fatalf("the hold was released %d times, want once", len(snapshots.ends))
+	}
+}
+
+func TestVolumeSnapshotFailedBackupRetriesAReleaseFinalizerDropThatConflicted(t *testing.T) {
+	t.Parallel()
+	snapshots := &fakeSnapshotClient{beginErr: fmt.Errorf("instance /cluster/snapshot/begin: %w", webserver.ErrSnapshotHoldConflict)}
+	backup := snapshotBackup()
+	armed := false
+	r := newConflictingSnapshotReconciler(t, snapshots, &armed,
+		append(snapshotVolumeObjects(), snapshotCluster(), backup, readyReplicaPod())...)
+	reconcileBackup(t, r, backup)
+
+	// The Backup fails, but the finalizer drop after it loses a conflict.
+	armed = true
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: backup.Namespace, Name: backup.Name}}
+	if _, err := r.Reconcile(context.Background(), req); !apierrors.IsConflict(err) {
+		t.Fatalf("reconcile error = %v, want the injected conflict", err)
+	}
+	failed := getSnapshotBackup(t, r, backup.Name)
+	if failed.Status.Phase != mysqlv1alpha1.BackupPhaseFailed || !controllerutil.ContainsFinalizer(failed, snapshotReleaseFinalizer) {
+		t.Fatalf("phase = %q, finalizers = %v: want failed with the finalizer still on", failed.Status.Phase, failed.Finalizers)
+	}
+
+	// A terminal Backup still drops it.
+	reconcileBackup(t, r, backup)
+	expectBackupFailed(t, r, backup.Name, reasonSnapshotPrepareFailed)
 }
 
 func TestVolumeSnapshotOwnerReference(t *testing.T) {

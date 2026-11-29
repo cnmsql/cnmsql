@@ -122,7 +122,7 @@ func (r *BackupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}
 
 	if backupTerminal(backup.Status.Phase) {
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, r.dropTerminalSnapshotRelease(ctx, backup)
 	}
 
 	cluster := &mysqlv1alpha1.Cluster{}
