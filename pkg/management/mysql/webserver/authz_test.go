@@ -148,3 +148,31 @@ func TestAuthorizeClientsOverMutualTLS(t *testing.T) {
 		t.Fatalf("operator manager upgrade: status = %d", got)
 	}
 }
+
+func TestAuthorizeClientsPoolerIdentity(t *testing.T) {
+	ok := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	handler := AuthorizeClients(ok)
+	cases := []struct {
+		name, method, path string
+		want               int
+	}{
+		{"pooler lists users", http.MethodGet, "/pooler/users", http.StatusOK},
+		{"pooler cannot list managed users", http.MethodGet, "/user/list", http.StatusForbidden},
+		{"pooler cannot stream a backup", http.MethodGet, "/cluster/backup", http.StatusForbidden},
+		{"pooler cannot post to its route", http.MethodPost, "/pooler/users", http.StatusForbidden},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, requestAs(tc.method, tc.path, PoolerCommonName))
+			if rec.Code != tc.want {
+				t.Fatalf("status = %d, want %d", rec.Code, tc.want)
+			}
+		})
+	}
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, requestAs(http.MethodGet, "/pooler/users", OperatorCommonName))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("operator status = %d, want 200", rec.Code)
+	}
+}

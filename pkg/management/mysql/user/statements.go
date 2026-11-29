@@ -46,13 +46,31 @@ type Dialect struct {
 	// 8.0.16+). MariaDB sets it false: the builder emits a plain REVOKE, and the
 	// Manager tolerates "non-existing grant" errors to stay idempotent.
 	RevokeIfExists bool
+
+	// AccountLockedExpr is the SQL boolean expression that is true for a
+	// locked account in PoolerUsersQuery. mysql.user is aliased as u and, when
+	// AccountLockedJoin is set, mysql.global_priv as gp.
+	AccountLockedExpr string
+	// AccountLockedJoin is an optional JOIN clause that makes the columns used
+	// by AccountLockedExpr available.
+	AccountLockedJoin string
 }
 
 // MySQLDialect is the default dialect: full MySQL 8.0+ user-management syntax.
-var MySQLDialect = Dialect{RevokeIfExists: true}
+var MySQLDialect = Dialect{
+	RevokeIfExists:    true,
+	AccountLockedExpr: "u.account_locked = 'Y'",
+}
 
 // MariaDBDialect drops MySQL-only syntax REVOKE cannot use on MariaDB.
-var MariaDBDialect = Dialect{RevokeIfExists: false}
+//
+// MariaDB (10.4+) keeps the lock flag in the JSON column of mysql.global_priv;
+// the mysql.user view has no account_locked column.
+var MariaDBDialect = Dialect{
+	RevokeIfExists:    false,
+	AccountLockedExpr: "JSON_VALUE(gp.Priv, '$.account_locked') = 'true'",
+	AccountLockedJoin: "JOIN mysql.global_priv gp ON gp.User = u.User AND gp.Host = u.Host",
+}
 
 // reservedUsers are the operator- and server-owned accounts that must never be
 // created, altered or dropped through the declarative/control API. They mirror
@@ -438,6 +456,20 @@ func ListUsersQuery() string {
 		"AND User NOT IN ('cnmsql_control', 'cnmsql_repl', " +
 		"'cnmsql_backup', 'cnmsql_metrics') " +
 		"ORDER BY User, Host"
+}
+
+// PoolerUsersQuery returns every account with its plugin, hex-encoded
+// authentication string, TLS requirement and lock state. Reserved accounts are
+// filtered by the caller. Without a dialect lock expression the MySQL one is
+// used.
+func PoolerUsersQuery(d Dialect) string {
+	locked := d.AccountLockedExpr
+	if locked == "" {
+		locked = MySQLDialect.AccountLockedExpr
+	}
+	return "SELECT u.User, u.Host, u.plugin, HEX(u.authentication_string), u.ssl_type, " +
+		"COALESCE(" + locked + ", 0) FROM mysql.user u " + d.AccountLockedJoin +
+		" ORDER BY u.User, u.Host"
 }
 
 // ShowGrantsQuery returns SHOW GRANTS for the account.
