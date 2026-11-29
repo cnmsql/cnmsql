@@ -294,3 +294,22 @@ func TestApplyRulesReadOnlyOnly(t *testing.T) {
 	}
 	done(t, m)
 }
+
+func TestUptime(t *testing.T) {
+	a, m := newApplier(t)
+	m.ExpectQuery(uptimeQuery).WillReturnRows(sqlmock.NewRows([]string{"Variable_Value"}).AddRow("42"))
+	n, err := a.Uptime(context.Background())
+	if err != nil || n != 42 {
+		t.Fatalf("%d %v", n, err)
+	}
+	done(t, m)
+}
+
+func TestReloadTLS(t *testing.T) {
+	a, m := newApplier(t)
+	m.ExpectExec("PROXYSQL RELOAD TLS").WillReturnResult(sqlmock.NewResult(0, 0))
+	if err := a.ReloadTLS(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	done(t, m)
+}

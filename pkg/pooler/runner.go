@@ -33,6 +33,7 @@ import (
 	"time"
 
 	_ "github.com/go-sql-driver/mysql" // database/sql driver for the admin interface
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -77,13 +78,20 @@ type RunOptions struct {
 // runner is the state of one `manager pooler run`.
 type runner struct {
 	opts    RunOptions
+	tls     TLSPaths
 	health  *health
 	applier *admin.Applier
 	users   UserSource
 	monitor *monitorSync
+	uptime  uptimeWatch
 
 	// syncNow asks the user loop for an early sync.
 	syncNow chan struct{}
+	// reapply asks the watch loop to apply the Pooler again.
+	reapply chan struct{}
+	// tlsReloadPending is set when the datadir certificate copies changed and
+	// PROXYSQL RELOAD TLS has not succeeded since. Used by the user loop only.
+	tlsReloadPending bool
 
 	mu      sync.Mutex
 	servers []v1alpha1.PoolerServer
@@ -91,10 +99,22 @@ type runner struct {
 	paused bool
 }
 
+func newRunner(opts RunOptions) *runner {
+	return &runner{
+		opts:    opts,
+		tls:     tlsPathsIn(opts.SecretsDir),
+		health:  newHealth(net.JoinHostPort("127.0.0.1", strconv.Itoa(mainPort))),
+		monitor: &monitorSync{dir: filepath.Join(opts.SecretsDir, monitorSubdir)},
+		syncNow: make(chan struct{}, 1),
+		reapply: make(chan struct{}, 1),
+	}
+}
+
 // Run writes proxysql.cnf, supervises proxysql as a child, applies the
 // routing from the pod's Pooler, syncs users from the Cluster and serves the
-// health endpoints. It returns nil once ctx is cancelled and the child exited,
-// and an error when the child exits on its own.
+// health endpoints. It returns nil once ctx is cancelled and the child exited.
+// It returns an error, so the container restarts, when the child exits on its
+// own or when the admin interface or the Pooler watch cannot be set up.
 func Run(ctx context.Context, opts RunOptions) error {
 	log := logf.FromContext(ctx).WithValues("pooler", opts.PoolerName, "namespace", opts.Namespace, "pod", opts.PodName)
 	ctx = logf.IntoContext(ctx, log)
@@ -104,30 +124,23 @@ func Run(ctx context.Context, opts RunOptions) error {
 	if opts.SyncPeriod <= 0 {
 		opts.SyncPeriod = 30 * time.Second
 	}
-	tls := tlsPathsIn(opts.SecretsDir)
+	r := newRunner(opts)
+	r.users = newHTTPUserSource(r.tls)
 
 	adminPassword, err := readSecretFile(filepath.Join(opts.SecretsDir, "admin", "password"))
 	if err != nil {
 		return err
 	}
-	monitor, err := readMonitorConfig(filepath.Join(opts.SecretsDir, monitorSubdir))
+	monitor, err := readMonitorConfig(r.monitor.dir)
 	if err != nil {
 		return err
 	}
-	cfgPath, err := writeConfig(opts.ConfigDir, renderConfig(adminPassword, monitor.Username, monitor.Password, tls))
+	cfgPath, err := writeConfig(opts.ConfigDir, renderConfig(adminPassword, monitor.Username, monitor.Password, r.tls))
 	if err != nil {
 		return err
 	}
-	if err := prepareDataDir(opts.DataDir, tls); err != nil {
+	if err := prepareDataDir(opts.DataDir, r.tls); err != nil {
 		return err
-	}
-
-	r := &runner{
-		opts:    opts,
-		health:  newHealth(net.JoinHostPort("127.0.0.1", strconv.Itoa(mainPort))),
-		users:   newHTTPUserSource(tls),
-		monitor: &monitorSync{dir: filepath.Join(opts.SecretsDir, monitorSubdir)},
-		syncNow: make(chan struct{}, 1),
 	}
 
 	srv := &http.Server{Addr: healthAddr, Handler: r.health.handler(), ReadHeaderTimeout: 5 * time.Second}
@@ -142,7 +155,10 @@ func Run(ctx context.Context, opts RunOptions) error {
 		_ = srv.Shutdown(shutdownCtx)
 	}()
 
-	child := exec.Command("proxysql", "--foreground", "-c", cfgPath, "-D", opts.DataDir)
+	// --exit-on-error: ProxySQL must never restart a crashed worker in place,
+	// which would come back without the runtime state this manager applied.
+	// The process exits instead, Run returns and the container restarts.
+	child := exec.Command("proxysql", "--foreground", "--exit-on-error", "-c", cfgPath, "-D", opts.DataDir)
 	child.Stdout, child.Stderr = os.Stdout, os.Stderr
 	if err := child.Start(); err != nil {
 		return fmt.Errorf("starting proxysql: %w", err)
@@ -158,21 +174,35 @@ func Run(ctx context.Context, opts RunOptions) error {
 
 	workCtx, cancelWork := context.WithCancel(ctx)
 	defer cancelWork()
-	go r.work(workCtx, adminPassword)
+	workErr := make(chan error, 1)
+	go func() { workErr <- r.work(workCtx, adminPassword) }()
 
-	select {
-	case err := <-exited:
-		cancelWork()
-		if err == nil {
-			err = errors.New("proxysql exited")
-		}
-		return fmt.Errorf("proxysql exited: %w", err)
-	case <-ctx.Done():
+	stopChild := func() {
 		cancelWork()
 		log.Info("Stopping ProxySQL")
 		_ = child.Process.Signal(syscall.SIGTERM)
 		<-exited
-		return nil
+	}
+	for {
+		select {
+		case err := <-exited:
+			cancelWork()
+			if err == nil {
+				err = errors.New("exited with status 0")
+			}
+			return fmt.Errorf("proxysql exited: %w", err)
+		case err := <-workErr:
+			if err == nil {
+				// Unsupported version: the pod stays unready, the child runs.
+				workErr = nil
+				continue
+			}
+			stopChild()
+			return err
+		case <-ctx.Done():
+			stopChild()
+			return nil
+		}
 	}
 }
 
@@ -187,43 +217,43 @@ func prepareDataDir(dataDir string, tls TLSPaths) error {
 			return fmt.Errorf("removing stale %s: %w", name, err)
 		}
 	}
-	return installFrontendTLS(tls, dataDir)
+	_, err := syncFrontendTLS(tls, dataDir)
+	return err
 }
 
 // work connects to the admin interface, checks the version, then applies the
-// Pooler and runs the user loop until ctx is done. A failure here leaves the
-// pod unready; the child keeps running.
-func (r *runner) work(ctx context.Context, adminPassword string) {
+// Pooler and runs the user loop until ctx is done. It returns nil when ctx is
+// done or the version is unsupported (the pod then stays unready with the
+// reason), and an error for any setup failure, which restarts the container.
+func (r *runner) work(ctx context.Context, adminPassword string) error {
 	log := logf.FromContext(ctx)
 	db, err := sql.Open("mysql", adminDSN(adminPassword))
 	if err != nil {
-		log.Error(err, "Could not open the ProxySQL admin interface")
-		return
+		return fmt.Errorf("opening the ProxySQL admin interface: %w", err)
 	}
 	defer func() { _ = db.Close() }()
 	db.SetMaxOpenConns(2)
 	r.applier = &admin.Applier{DB: db}
 
 	if !waitForAdmin(ctx, db) {
-		return
+		return nil
 	}
 	major, minor, patch, err := r.applier.Version(ctx)
 	if err != nil {
-		log.Error(err, "Could not read the ProxySQL version")
-		r.health.setUnsupported("could not read the ProxySQL version")
-		return
+		return err
 	}
 	if major < minMajor {
 		msg := fmt.Sprintf("ProxySQL %d.%d.%d is below the supported minimum %d.0", major, minor, patch, minMajor)
 		log.Info("Refused to go ready on an unsupported ProxySQL version", "version",
 			fmt.Sprintf("%d.%d.%d", major, minor, patch), "minimum", fmt.Sprintf("%d.0", minMajor))
 		r.health.setUnsupported(msg)
-		return
+		return nil
 	}
 
 	if err := r.watchPooler(ctx); err != nil && ctx.Err() == nil {
-		log.Error(err, "Pooler watch failed")
+		return fmt.Errorf("watching the Pooler: %w", err)
 	}
+	return nil
 }
 
 // waitForAdmin polls the admin interface until it answers or ctx is done.
@@ -285,33 +315,46 @@ func (r *runner) watchPooler(ctx context.Context) error {
 	}); err != nil {
 		return err
 	}
-	go func() {
-		if err := c.Start(ctx); err != nil && ctx.Err() == nil {
-			log.Error(err, "Pooler cache stopped")
-		}
-	}()
+	cacheErr := make(chan error, 1)
+	go func() { cacheErr <- c.Start(ctx) }()
 	if !c.WaitForCacheSync(ctx) {
 		return errors.New("pooler cache did not sync")
 	}
+	notify()
 
 	key := types.NamespacedName{Namespace: r.opts.Namespace, Name: r.opts.PoolerName}
 	var retry <-chan time.Time
 	var lastAnnotation string
-	userLoopStarted := false
+	userLoopStarted, waitingLogged := false, false
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case err := <-cacheErr:
+			if err == nil {
+				err = errors.New("pooler cache stopped")
+			}
+			return err
 		case <-changed:
+		case <-r.reapply:
 		case <-retry:
 		}
 		retry = nil
 		p := &v1alpha1.Pooler{}
 		if err := c.Get(ctx, key, p); err != nil {
+			if apierrors.IsNotFound(err) {
+				// The informer reports its creation; nothing to retry.
+				if !waitingLogged {
+					log.Info("Waiting for the Pooler to exist")
+					waitingLogged = true
+				}
+				continue
+			}
 			log.Info("Could not read the Pooler", "error", err.Error())
 			retry = time.After(routingRetryDelay)
 			continue
 		}
+		waitingLogged = false
 		r.setServers(p.Status.Servers)
 		annotation := p.Annotations[SyncUsersAnnotation]
 		if userLoopStarted && annotation != lastAnnotation {
@@ -363,11 +406,16 @@ func (r *runner) applyRouting(ctx context.Context, p *v1alpha1.Pooler) error {
 		return err
 	}
 	// PROXYSQL PAUSE/RESUME fail when ProxySQL is already in that state.
-	if p.Spec.Paused != r.paused {
+	r.mu.Lock()
+	paused := r.paused
+	r.mu.Unlock()
+	if p.Spec.Paused != paused {
 		if err := r.applier.SetPaused(ctx, p.Spec.Paused); err != nil {
 			return err
 		}
+		r.mu.Lock()
 		r.paused = p.Spec.Paused
+		r.mu.Unlock()
 	}
 	r.health.markServersApplied(hash)
 	logf.FromContext(ctx).Info("Applied pooler routing", "servers", len(p.Status.Servers), "hash", hash)
@@ -382,43 +430,90 @@ func (r *runner) requestUserSync() {
 	}
 }
 
-// userLoop syncs the monitor account and the users at start, every
-// SyncPeriod, and on request, at most once per userSyncDebounce for requests.
-// Until a sync succeeds, failures are retried every userRetryDelay.
+// userLoop runs the periodic sync: monitor account and users at start, every
+// SyncPeriod, and on request.
 func (r *runner) userLoop(ctx context.Context) {
-	ticker := time.NewTicker(r.opts.SyncPeriod)
-	defer ticker.Stop()
-	var pending <-chan time.Time
-	var last time.Time
-	run := func() {
-		last = time.Now()
-		if !r.syncUsers(ctx) && !r.health.usersSynced() {
-			pending = time.After(userRetryDelay)
-		}
-	}
-	run()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			pending = nil
-			run()
-		case <-r.syncNow:
-			if pending == nil {
-				pending = time.After(max(0, userSyncDebounce-time.Since(last)))
-			}
-		case <-pending:
-			pending = nil
-			run()
-		}
+	syncScheduler{
+		period:   r.opts.SyncPeriod,
+		debounce: userSyncDebounce,
+		retry:    userRetryDelay,
+		requests: r.syncNow,
+		sync:     func() bool { return r.syncUsers(ctx) },
+	}.run(ctx)
+}
+
+// uptimeWatch detects a ProxySQL restart from its uptime going backwards.
+type uptimeWatch struct {
+	last int64
+	seen bool
+}
+
+// restarted records uptime and reports whether it went backwards since the
+// previous reading.
+func (u *uptimeWatch) restarted(uptime int64) bool {
+	back := u.seen && uptime < u.last
+	u.last, u.seen = uptime, true
+	return back
+}
+
+// forgetAppliedState drops everything cached about what ProxySQL runs, after
+// a restart of the ProxySQL process wiped its runtime state: the pod goes
+// unready, the watch loop applies the Pooler again and the next monitor sync
+// re-applies the monitor Secret.
+func (r *runner) forgetAppliedState() {
+	r.health.reset()
+	r.monitor.applied = nil
+	r.mu.Lock()
+	r.paused = false
+	r.mu.Unlock()
+	select {
+	case r.reapply <- struct{}{}:
+	default:
 	}
 }
 
-// syncUsers runs one monitor and user sync and reports whether the users were
-// applied.
+// checkRestart compares ProxySQL's uptime with the previous tick and resets
+// the cached state when it went backwards.
+func (r *runner) checkRestart(ctx context.Context) {
+	uptime, err := r.applier.Uptime(ctx)
+	if err != nil {
+		logf.FromContext(ctx).Info("Could not read the ProxySQL uptime", "error", err.Error())
+		return
+	}
+	if r.uptime.restarted(uptime) {
+		logf.FromContext(ctx).Info("Detected a ProxySQL restart, applying the state again", "uptime", uptime)
+		r.forgetAppliedState()
+	}
+}
+
+// reloadTLS copies a rotated client-facing certificate or CA into the datadir
+// and makes ProxySQL reload it. The backend certificate (ssl_p2s_*) is read
+// by ProxySQL from the mounted files directly.
+func (r *runner) reloadTLS(ctx context.Context) {
+	log := logf.FromContext(ctx)
+	changed, err := syncFrontendTLS(r.tls, r.opts.DataDir)
+	if err != nil {
+		log.Error(err, "Could not copy the pooler certificate")
+		return
+	}
+	if !changed && !r.tlsReloadPending {
+		return
+	}
+	r.tlsReloadPending = true
+	if err := r.applier.ReloadTLS(ctx); err != nil {
+		log.Error(err, "Could not reload the ProxySQL certificate")
+		return
+	}
+	r.tlsReloadPending = false
+	log.Info("Reloaded the ProxySQL certificate")
+}
+
+// syncUsers runs one restart check, certificate check, monitor sync and user
+// sync, and reports whether the users were applied.
 func (r *runner) syncUsers(ctx context.Context) bool {
 	log := logf.FromContext(ctx)
+	r.checkRestart(ctx)
+	r.reloadTLS(ctx)
 	if err := r.monitor.sync(ctx, r.applier); err != nil {
 		log.Error(err, "Could not configure the ProxySQL monitor")
 	}

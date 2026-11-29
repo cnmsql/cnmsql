@@ -17,6 +17,7 @@ limitations under the License.
 package pooler
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -127,23 +128,30 @@ func writePrivate(path string, data []byte) error {
 	return os.Chmod(path, 0o600)
 }
 
-// installFrontendTLS copies the client-facing certificate and the CA into the
-// datadir under the names ProxySQL loads its frontend TLS from.
-func installFrontendTLS(tls TLSPaths, dataDir string) error {
-	for src, dst := range map[string]string{
-		tls.ServerCert: "proxysql-cert.pem",
-		tls.ServerKey:  "proxysql-key.pem",
-		tls.CA:         "proxysql-ca.pem",
+// syncFrontendTLS copies the client-facing certificate and the CA into the
+// datadir under the names ProxySQL loads its frontend TLS from, and reports
+// whether any copy changed. Called at start and on every sync, it picks up a
+// rotated certificate; the caller then runs PROXYSQL RELOAD TLS.
+func syncFrontendTLS(tls TLSPaths, dataDir string) (changed bool, err error) {
+	for _, f := range []struct{ src, dst string }{
+		{tls.ServerCert, "proxysql-cert.pem"},
+		{tls.ServerKey, "proxysql-key.pem"},
+		{tls.CA, "proxysql-ca.pem"},
 	} {
-		data, err := os.ReadFile(src)
+		data, err := os.ReadFile(f.src)
 		if err != nil {
-			return fmt.Errorf("reading %s: %w", src, err)
+			return changed, fmt.Errorf("reading %s: %w", f.src, err)
 		}
-		if err := writePrivate(filepath.Join(dataDir, dst), data); err != nil {
-			return fmt.Errorf("writing %s: %w", dst, err)
+		dst := filepath.Join(dataDir, f.dst)
+		if cur, err := os.ReadFile(dst); err == nil && bytes.Equal(cur, data) {
+			continue
 		}
+		if err := writePrivate(dst, data); err != nil {
+			return changed, fmt.Errorf("writing %s: %w", f.dst, err)
+		}
+		changed = true
 	}
-	return nil
+	return changed, nil
 }
 
 // readSecretFile reads one key of a mounted Secret.

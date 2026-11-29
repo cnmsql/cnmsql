@@ -81,7 +81,7 @@ func TestWriteConfigIsPrivate(t *testing.T) {
 	}
 }
 
-func TestInstallFrontendTLS(t *testing.T) {
+func TestSyncFrontendTLS(t *testing.T) {
 	src, data := t.TempDir(), t.TempDir()
 	files := map[string]string{"crt": "CERT", "key": "KEY", "ca": "CA"}
 	for name, content := range files {
@@ -92,8 +92,8 @@ func TestInstallFrontendTLS(t *testing.T) {
 	paths := TLSPaths{
 		ServerCert: filepath.Join(src, "crt"), ServerKey: filepath.Join(src, "key"), CA: filepath.Join(src, "ca"),
 	}
-	if err := installFrontendTLS(paths, data); err != nil {
-		t.Fatal(err)
+	if changed, err := syncFrontendTLS(paths, data); err != nil || !changed {
+		t.Fatalf("first copy: changed=%v err=%v", changed, err)
 	}
 	expected := map[string]string{"proxysql-cert.pem": "CERT", "proxysql-key.pem": "KEY", "proxysql-ca.pem": "CA"}
 	for name, want := range expected {
@@ -104,6 +104,18 @@ func TestInstallFrontendTLS(t *testing.T) {
 	}
 	if st, _ := os.Stat(filepath.Join(data, "proxysql-key.pem")); st.Mode().Perm() != 0o600 {
 		t.Errorf("key mode %v", st.Mode().Perm())
+	}
+	if changed, err := syncFrontendTLS(paths, data); err != nil || changed {
+		t.Fatalf("unchanged files reported changed=%v err=%v", changed, err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "crt"), []byte("CERT2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := syncFrontendTLS(paths, data); err != nil || !changed {
+		t.Fatalf("rotated certificate not detected: changed=%v err=%v", changed, err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(data, "proxysql-cert.pem")); string(got) != "CERT2" {
+		t.Fatalf("rotated certificate not copied: %q", got)
 	}
 }
 

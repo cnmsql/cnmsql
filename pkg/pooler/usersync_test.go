@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 
@@ -180,4 +181,84 @@ func TestMonitorSyncAppliesOnlyChanges(t *testing.T) {
 	if err := m.sync(ctx, f); err != nil || f.calls != 4 || f.last.Password != "pw2" {
 		t.Fatalf("failed call not retried: calls=%d err=%v", f.calls, err)
 	}
+}
+
+// recordingSync returns results in order (then true) and reports each call.
+func recordingSync(results ...bool) (func() bool, <-chan struct{}) {
+	calls := make(chan struct{}, 100)
+	i := 0
+	return func() bool {
+		calls <- struct{}{}
+		ok := true
+		if i < len(results) {
+			ok = results[i]
+		}
+		i++
+		return ok
+	}, calls
+}
+
+func waitCalls(t *testing.T, calls <-chan struct{}, n int) {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	for i := range n {
+		select {
+		case <-calls:
+		case <-deadline:
+			t.Fatalf("got %d syncs, want %d", i, n)
+		}
+	}
+}
+
+func noMoreCalls(t *testing.T, calls <-chan struct{}, wait time.Duration) {
+	t.Helper()
+	select {
+	case <-calls:
+		t.Fatal("unexpected sync")
+	case <-time.After(wait):
+	}
+}
+
+func TestSyncSchedulerRetriesUntilFirstSuccess(t *testing.T) {
+	ctx := t.Context()
+	sync, calls := recordingSync(false, false, true, false)
+	requests := make(chan struct{}, 1)
+	go syncScheduler{period: time.Hour, debounce: 50 * time.Millisecond, retry: 10 * time.Millisecond,
+		requests: requests, sync: sync}.run(ctx)
+
+	// Start plus two retries, the third succeeds.
+	waitCalls(t, calls, 3)
+	// A request runs the fourth, which fails: no retry after a success.
+	requests <- struct{}{}
+	waitCalls(t, calls, 1)
+	noMoreCalls(t, calls, 100*time.Millisecond)
+}
+
+func TestSyncSchedulerCoalescesRequests(t *testing.T) {
+	ctx := t.Context()
+	sync, calls := recordingSync()
+	requests := make(chan struct{}, 1)
+	go syncScheduler{period: time.Hour, debounce: 200 * time.Millisecond, retry: time.Hour,
+		requests: requests, sync: sync}.run(ctx)
+	waitCalls(t, calls, 1)
+
+	// A burst inside the debounce window gives one sync.
+	start := time.Now()
+	for range 5 {
+		requests <- struct{}{}
+		time.Sleep(10 * time.Millisecond)
+	}
+	waitCalls(t, calls, 1)
+	if elapsed := time.Since(start); elapsed < 150*time.Millisecond {
+		t.Fatalf("burst synced after %s, before the debounce", elapsed)
+	}
+	noMoreCalls(t, calls, 300*time.Millisecond)
+}
+
+func TestSyncSchedulerRunsEveryPeriod(t *testing.T) {
+	ctx := t.Context()
+	sync, calls := recordingSync()
+	go syncScheduler{period: 30 * time.Millisecond, debounce: time.Hour, retry: time.Hour,
+		requests: make(chan struct{}), sync: sync}.run(ctx)
+	waitCalls(t, calls, 3)
 }

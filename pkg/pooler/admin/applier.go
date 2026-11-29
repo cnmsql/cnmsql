@@ -98,8 +98,8 @@ func (t *tx) rollback() {
 	_ = t.conn.Close()
 }
 
-func (a *Applier) exec(ctx context.Context, q string, args ...any) error {
-	if _, err := a.DB.ExecContext(ctx, q, args...); err != nil {
+func (a *Applier) exec(ctx context.Context, q string) error {
+	if _, err := a.DB.ExecContext(ctx, q); err != nil {
 		return fmt.Errorf("executing %q: %w", q, err)
 	}
 	return nil
@@ -352,4 +352,31 @@ func (a *Applier) SetPaused(ctx context.Context, paused bool) error {
 		return a.exec(ctx, "PROXYSQL PAUSE")
 	}
 	return a.exec(ctx, "PROXYSQL RESUME")
+}
+
+// uptimeQuery reads ProxySQL's uptime in seconds; it restarts from zero when
+// the ProxySQL process restarts.
+const uptimeQuery = "SELECT Variable_Value FROM stats_mysql_global WHERE Variable_Name = 'ProxySQL_Uptime'"
+
+// Uptime returns ProxySQL's uptime in seconds.
+func (a *Applier) Uptime(ctx context.Context) (int64, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var v string
+	if err := a.DB.QueryRowContext(ctx, uptimeQuery).Scan(&v); err != nil {
+		return 0, fmt.Errorf("reading ProxySQL uptime: %w", err)
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("unexpected ProxySQL uptime %q", v)
+	}
+	return n, nil
+}
+
+// ReloadTLS makes ProxySQL reload its frontend certificate files from the
+// datadir.
+func (a *Applier) ReloadTLS(ctx context.Context) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.exec(ctx, "PROXYSQL RELOAD TLS")
 }

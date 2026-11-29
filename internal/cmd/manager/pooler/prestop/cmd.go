@@ -20,13 +20,13 @@ limitations under the License.
 package prestop
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
+	ctrl "sigs.k8s.io/controller-runtime"
 
 	"github.com/cnmsql/cnmsql/pkg/pooler"
 )
@@ -42,14 +42,17 @@ func NewCommand() *cobra.Command {
 		Use:   "prestop",
 		Short: "Pause ProxySQL and wait for client connections to drain",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			log := ctrl.Log.WithName("pooler-prestop")
 			data, err := os.ReadFile(filepath.Join(secretsDir, "admin", "password"))
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "prestop: cannot read the admin password (%v); proceeding with shutdown\n", err)
+				log.Error(err, "Could not read the ProxySQL admin password, proceeding with shutdown")
 				return nil
 			}
 			if err := pooler.Drain(cmd.Context(), strings.TrimSpace(string(data)), timeout); err != nil {
-				fmt.Fprintf(os.Stderr, "prestop: %v; proceeding with shutdown\n", err)
+				log.Error(err, "Could not drain ProxySQL, proceeding with shutdown")
+				return nil
 			}
+			log.Info("Drained ProxySQL")
 			return nil
 		},
 	}

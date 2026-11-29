@@ -66,6 +66,16 @@ func (h *health) markUsersApplied() {
 	h.usersApplied = true
 }
 
+// reset forgets the applied routing and users, after ProxySQL lost its runtime
+// state: the pod is unready and /applied unanswered until both apply again.
+func (h *health) reset() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.serversApplied = false
+	h.usersApplied = false
+	h.appliedHash = ""
+}
+
 // setUnsupported keeps the pod unready with the given reason.
 func (h *health) setUnsupported(message string) {
 	h.mu.Lock()

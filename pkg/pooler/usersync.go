@@ -180,3 +180,46 @@ func (m *monitorSync) sync(ctx context.Context, a monitorSetter) error {
 	logf.FromContext(ctx).Info("Configured the ProxySQL monitor", "enabled", c.Enabled, "username", c.Username)
 	return nil
 }
+
+// syncScheduler runs sync at start, every period, and on requests. Requests
+// coalesce: at most one sync per debounce runs for them. Until a sync has
+// succeeded once, a failure is retried after retry; afterwards failures wait
+// for the next period or request.
+type syncScheduler struct {
+	period, debounce, retry time.Duration
+	requests                <-chan struct{}
+	sync                    func() bool
+}
+
+func (s syncScheduler) run(ctx context.Context) {
+	ticker := time.NewTicker(s.period)
+	defer ticker.Stop()
+	var pending <-chan time.Time
+	var last time.Time
+	succeeded := false
+	run := func() {
+		last = time.Now()
+		if s.sync() {
+			succeeded = true
+		} else if !succeeded {
+			pending = time.After(s.retry)
+		}
+	}
+	run()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			pending = nil
+			run()
+		case <-s.requests:
+			if pending == nil {
+				pending = time.After(max(0, s.debounce-time.Since(last)))
+			}
+		case <-pending:
+			pending = nil
+			run()
+		}
+	}
+}
