@@ -1374,3 +1374,11 @@ func (cluster *Cluster) BackupSecretName() string { return cluster.Name + "-back
 
 // DumpSecretName is the Secret holding the cnmsql_dump account's password.
 func (cluster *Cluster) DumpSecretName() string { return cluster.Name + "-dump" }
+
+// OperatorIssuesCertificates reports whether the operator creates a CA Issuer
+// for this cluster, which is the case unless both the server and the
+// replication TLS Secrets are user-provided.
+func (c *Cluster) OperatorIssuesCertificates() bool {
+	certs := c.Spec.Certificates
+	return certs == nil || certs.ServerTLSSecret == "" || certs.ReplicationTLSSecret == ""
+}

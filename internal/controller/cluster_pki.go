@@ -35,7 +35,7 @@ func (r *ClusterReconciler) ensureCertificates(ctx context.Context, cluster *mys
 	certs := cluster.Spec.Certificates
 	needServerCertificates := certs == nil || certs.ServerTLSSecret == ""
 	needClientCertificate := certs == nil || certs.ReplicationTLSSecret == ""
-	needCAIssuer := needServerCertificates || needClientCertificate
+	needCAIssuer := cluster.OperatorIssuesCertificates()
 	if needCAIssuer && (certs == nil || certs.ServerCASecret == "") {
 		if err := r.ensureCertManagerResource(ctx, cluster, plan.SelfSignedIssuer, map[string]any{
 			"selfSigned": map[string]any{},

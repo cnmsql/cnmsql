@@ -234,6 +234,10 @@ func main() {
 					setupLog.Error(err, "Failed to set up webhook", "webhook", "databaseuser")
 					return err
 				}
+				if err := webhookv1alpha1.SetupPoolerWebhookWithManager(mgr); err != nil {
+					setupLog.Error(err, "Failed to set up webhook", "webhook", "pooler")
+					return err
+				}
 				if err := webhookv1alpha1.SetupDatabaseWebhookWithManager(mgr); err != nil {
 					setupLog.Error(err, "Failed to set up webhook", "webhook", "database")
 					return err
