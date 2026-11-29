@@ -87,6 +87,7 @@ All resources are owned by the Pooler and named after it.
 | ServiceAccount, Role, RoleBinding | `<pooler>` | Read access to this Pooler only. |
 | Certificate | `<pooler>-client` | CN `cnmsql-pooler`. Used to call the instance manager and to authenticate to mysqld. Skipped when `spec.certificates.clientTLSSecret` is set (required when the Cluster sets `clientCASecret`). |
 | Certificate | `<pooler>-server` | Client-facing TLS. Skipped when `spec.certificates.serverTLSSecret` is set. |
+| Secret | `<pooler>-client`, `<pooler>-server` | Written by cert-manager for the Certificates above. The operator adds the Pooler as an owner, so deleting the Pooler removes them. Secrets you supply yourself are never touched. |
 | Secret | `<pooler>-admin` | Random ProxySQL admin password, mounted only into the pods. |
 | PodDisruptionBudget | `<pooler>` | `maxUnavailable: 1`, only when `instances > 1`. |
 | PodMonitor | `<pooler>` | Only with `spec.monitoring.enablePodMonitor`. |

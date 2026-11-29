@@ -193,6 +193,10 @@ var _ = Describe("Pooler lifecycle", Ordered, Label("feature"), func() {
 			"deployment/" + e.pooler,
 			"service/" + e.pooler,
 			"secret/" + e.pooler + "-admin",
+			// cert-manager writes these; the operator adds the Pooler as an
+			// owner so the client credential does not outlive it.
+			"secret/" + e.pooler + "-client",
+			"secret/" + e.pooler + "-server",
 			"certificate.cert-manager.io/" + e.pooler + "-client",
 			"certificate.cert-manager.io/" + e.pooler + "-server",
 			"serviceaccount/" + e.pooler,

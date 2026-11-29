@@ -185,6 +185,7 @@ func (r *PoolerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			return err
 		}},
 		{"Certificates", func() error { return r.ensurePoolerCertificates(ctx, pooler, cluster) }},
+		{"TLS Secret owner references", func() error { return r.ensurePoolerTLSSecretOwnership(ctx, pooler) }},
 		{"Deployment", func() error { return r.ensurePoolerDeployment(ctx, pooler, cluster) }},
 		{"Service", func() error { return r.ensurePoolerService(ctx, pooler) }},
 		{"PodDisruptionBudget", func() error { return r.ensurePoolerPDB(ctx, pooler) }},

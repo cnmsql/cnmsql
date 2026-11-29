@@ -591,6 +591,59 @@ func (r *PoolerReconciler) ensurePoolerCertificates(
 	}, certificateGVK)
 }
 
+// ensurePoolerTLSSecretOwnership makes the Pooler an owner of the TLS Secrets
+// cert-manager writes for the operator-issued certificates, so they are
+// garbage-collected with it: the client Secret holds a certificate that may
+// read every proxied account's password hash and must not outlive the Pooler.
+// User-supplied Secrets are never touched, and a Secret not issued yet is not
+// an error. Only metadata.ownerReferences is patched, and only when missing.
+func (r *PoolerReconciler) ensurePoolerTLSSecretOwnership(
+	ctx context.Context, pooler *mysqlv1alpha1.Pooler,
+) error {
+	certs := pooler.Spec.Certificates
+	var names []string
+	if certs == nil || certs.ClientTLSSecret == "" {
+		names = append(names, poolerClientTLSSecretName(pooler))
+	}
+	if certs == nil || certs.ServerTLSSecret == "" {
+		names = append(names, poolerServerTLSSecretName(pooler))
+	}
+	for _, name := range names {
+		secret := &corev1.Secret{}
+		if err := r.Get(ctx, types.NamespacedName{Namespace: pooler.Namespace, Name: name}, secret); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return err
+		}
+		if metav1.IsControlledBy(secret, pooler) || hasOwnerUID(secret.OwnerReferences, pooler.UID) {
+			continue
+		}
+		before := secret.DeepCopy()
+		secret.OwnerReferences = append(secret.OwnerReferences, metav1.OwnerReference{
+			APIVersion:         mysqlv1alpha1.GroupVersion.String(),
+			Kind:               "Pooler",
+			Name:               pooler.Name,
+			UID:                pooler.UID,
+			BlockOwnerDeletion: new(true),
+			Controller:         new(false),
+		})
+		if err := r.Patch(ctx, secret, client.MergeFrom(before)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func hasOwnerUID(refs []metav1.OwnerReference, uid types.UID) bool {
+	for _, ref := range refs {
+		if ref.UID == uid {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *PoolerReconciler) ensurePoolerDeployment(
 	ctx context.Context, pooler *mysqlv1alpha1.Pooler, cluster *mysqlv1alpha1.Cluster,
 ) error {
