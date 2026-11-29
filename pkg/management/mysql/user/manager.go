@@ -19,6 +19,7 @@ package user
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 
 	"github.com/cnmsql/cnmsql/pkg/management/mysql/pool"
@@ -162,6 +163,19 @@ func (m *Manager) showGrants(ctx context.Context, name, host string) ([]string, 
 // CreateDatabase creates the schema with optional charset/collation.
 func (m *Manager) CreateDatabase(ctx context.Context, req CreateDatabaseRequest) error {
 	return m.exec(ctx, CreateDatabaseStatement(req))
+}
+
+// DatabaseExists reports whether the schema exists.
+func (m *Manager) DatabaseExists(ctx context.Context, name string) (bool, error) {
+	var found int
+	err := m.conn.QueryRowContext(ctx, DatabaseExistsQuery(), name).Scan(&found)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("looking up database %s: %w", name, err)
+	}
+	return true, nil
 }
 
 // DropDatabase drops the schema.
