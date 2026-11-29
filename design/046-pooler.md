@@ -325,7 +325,10 @@ move servers between hostgroups.
 
 The operator updates the Pooler status in the same reconcile that changes
 the primary, so routing lags the operator's decision by one watch event, not
-by a probe period. ProxySQL's own ping/connect checks stay on: they shun a
+by a probe period. The Pooler controller writes `status.servers` and
+`WriterAvailable` first in each reconcile, before any call to the primary
+or the pooler pods (monitor account, skipped users, applied routing), and
+runs up to four reconciles at once. ProxySQL's own ping/connect checks stay on: they shun a
 server that stops answering faster than Kubernetes readiness would, but
 they never add a server the operator did not list.
 

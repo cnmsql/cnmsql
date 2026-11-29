@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -74,22 +75,40 @@ func poolerClusterName(obj client.Object) []string {
 	return []string{p.Spec.Cluster.Name}
 }
 
-// updatePoolerStatus computes the routing table, the skipped users, the pod
-// counts and the conditions, and writes the status when it changed. It reports
-// whether some ready pod runs a stale routing (not merely: no pod is ready).
+// poolerAppliedProbes bounds the concurrent /applied reads of one reconcile.
+const poolerAppliedProbes = 8
+
+// patchPoolerRouting computes the routing table and the WriterAvailable
+// condition from the Cluster and its Pods, and writes them when they changed.
+// It reads only the API server, so a routing change is never held back by a
+// slow primary or pooler pod.
+func (r *PoolerReconciler) patchPoolerRouting(
+	ctx context.Context, p *mysqlv1alpha1.Pooler, cluster *mysqlv1alpha1.Cluster,
+) error {
+	pods := &corev1.PodList{}
+	if err := r.List(ctx, pods, client.InNamespace(cluster.Namespace),
+		client.MatchingLabels{clusterLabel: cluster.Name}); err != nil {
+		return err
+	}
+	before := p.DeepCopy()
+	p.Status.Servers = computePoolerServers(cluster, pods.Items)
+	r.setPoolerCondition(p, writerAvailableCondition(cluster, p.Status.Servers))
+	if apiequality.Semantic.DeepEqual(before.Status, p.Status) {
+		return nil
+	}
+	return r.Status().Patch(ctx, p, client.MergeFrom(before))
+}
+
+// updatePoolerStatus computes the skipped users, the pod counts and the
+// remaining conditions against the routing patchPoolerRouting wrote, and
+// writes the status when it changed. It reports whether some ready pod runs a
+// stale routing (not merely: no pod is ready).
 func (r *PoolerReconciler) updatePoolerStatus(
 	ctx context.Context, control PoolerControlClient, p *mysqlv1alpha1.Pooler, cluster *mysqlv1alpha1.Cluster,
 ) (routingStale bool, err error) {
 	before := p.DeepCopy()
 	status := &p.Status
 
-	pods := &corev1.PodList{}
-	if err := r.List(ctx, pods, client.InNamespace(cluster.Namespace),
-		client.MatchingLabels{clusterLabel: cluster.Name}); err != nil {
-		return false, err
-	}
-	status.Servers = computePoolerServers(cluster, pods.Items)
-	r.setPoolerCondition(p, writerAvailableCondition(cluster, status.Servers))
 	r.syncSkippedUsers(ctx, control, p, cluster)
 
 	deploy := &appsv1.Deployment{}
@@ -218,10 +237,10 @@ func (r *PoolerReconciler) syncSkippedUsers(
 	})
 }
 
-// routingAppliedCondition asks every ready pooler pod which routing it runs
-// and compares it with the hash of status.servers and the spec. A pod that
-// cannot be reached counts as behind. It also returns how many ready pods are
-// behind.
+// routingAppliedCondition asks every ready pooler pod, concurrently, which
+// routing it runs and compares it with the hash of status.servers and the
+// spec. A pod that cannot be reached counts as behind. It also returns how
+// many ready pods are behind.
 func (r *PoolerReconciler) routingAppliedCondition(
 	ctx context.Context, control PoolerControlClient, p *mysqlv1alpha1.Pooler,
 ) (metav1.Condition, int, error) {
@@ -232,22 +251,34 @@ func (r *PoolerReconciler) routingAppliedCondition(
 	}
 	want := pooler.RoutingHash(p.Status.Servers, &p.Spec)
 	ready := 0
-	var behind []string
+	var (
+		mu     sync.Mutex
+		behind []string
+		wg     sync.WaitGroup
+	)
+	sem := make(chan struct{}, poolerAppliedProbes)
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		if pod.DeletionTimestamp != nil || !podReady(pod) || pod.Status.PodIP == "" {
 			continue
 		}
 		ready++
-		applied, err := control.PoolerApplied(ctx, pod.Status.PodIP)
-		if err != nil {
-			logf.FromContext(ctx).V(1).Info("Could not read the applied routing of a pooler pod",
-				"pod", pod.Name, "error", err.Error())
-		}
-		if err != nil || applied != want {
-			behind = append(behind, pod.Name)
-		}
+		wg.Go(func() {
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			applied, err := control.PoolerApplied(ctx, pod.Status.PodIP)
+			if err != nil {
+				logf.FromContext(ctx).V(1).Info("Could not read the applied routing of a pooler pod",
+					"pod", pod.Name, "error", err.Error())
+			}
+			if err != nil || applied != want {
+				mu.Lock()
+				behind = append(behind, pod.Name)
+				mu.Unlock()
+			}
+		})
 	}
+	wg.Wait()
 	slices.Sort(behind)
 	switch {
 	case len(behind) > 0:

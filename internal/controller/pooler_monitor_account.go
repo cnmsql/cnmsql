@@ -59,6 +59,10 @@ const (
 	// poolerMonitorCheckInterval bounds how often the account's existence is
 	// checked on the primary once it is applied.
 	poolerMonitorCheckInterval = 10 * time.Minute
+	// poolerMonitorRetryInterval is the least time between two attempts on
+	// the primary after one failed, so an unreachable primary is not asked on
+	// every reconcile.
+	poolerMonitorRetryInterval = 30 * time.Second
 )
 
 // ensurePoolerMonitorSecret creates the <cluster>-pooler-monitor Secret with a
@@ -110,7 +114,8 @@ func (r *PoolerReconciler) ensurePoolerMonitorSecret(ctx context.Context, cluste
 // While the Secret's password is the one last applied and it says enabled, the
 // existence check (ListUsers) runs at most every poolerMonitorCheckInterval per
 // Cluster, and no SQL is sent in between. A freshly created Secret is always
-// checked.
+// checked. After a failed attempt the primary is left alone for
+// poolerMonitorRetryInterval.
 //
 // A replica cluster's primary is read-only and gets its accounts from the
 // source, so the account cannot be applied there: the Secret says enabled
@@ -137,15 +142,26 @@ func (r *PoolerReconciler) reconcilePoolerMonitorAccount(
 	fingerprint := passwordFingerprint(password)
 	applied := secret.Annotations[poolerMonitorAppliedAnnotation] == fingerprint &&
 		string(secret.Data[poolerMonitorEnabledKey]) == poolerMonitorEnabled
-	if applied && !secretCreated && !r.monitorCheckDue(cluster.UID) {
+	if !r.monitorCheckDue(cluster.UID, applied && !secretCreated) {
 		return nil
 	}
 
+	err := r.applyPoolerMonitorAccount(ctx, control, cluster, secret, password, fingerprint, applied)
+	r.markMonitorChecked(cluster.UID, err != nil)
+	return err
+}
+
+// applyPoolerMonitorAccount checks the account on the primary, creates or
+// re-passwords it when needed, and records the result on the Secret.
+func (r *PoolerReconciler) applyPoolerMonitorAccount(
+	ctx context.Context, control PoolerControlClient, cluster *mysqlv1alpha1.Cluster,
+	secret *corev1.Secret, password, fingerprint string, applied bool,
+) error {
+	primary := cluster.Status.CurrentPrimary
 	users, err := control.ListUsers(ctx, cluster, primary)
 	if err != nil {
 		return fmt.Errorf("list users on %s: %w", primary, err)
 	}
-	r.markMonitorChecked(cluster.UID)
 	exists := false
 	for _, u := range users.Users {
 		if u.Name == poolerMonitorUser && u.Host == poolerMonitorHost {
@@ -207,22 +223,36 @@ func (r *PoolerReconciler) setPoolerMonitorSecretState(
 	return r.Patch(ctx, secret, client.MergeFrom(before))
 }
 
-// monitorCheckDue reports whether the Cluster's monitor account has not been
-// checked within poolerMonitorCheckInterval.
-func (r *PoolerReconciler) monitorCheckDue(cluster types.UID) bool {
+// monitorCheckDue reports whether the Cluster's monitor account should be
+// checked on the primary now: not within poolerMonitorRetryInterval of a
+// failed attempt, and, when it is known to be applied, not within
+// poolerMonitorCheckInterval of the last check.
+func (r *PoolerReconciler) monitorCheckDue(cluster types.UID, applied bool) bool {
 	r.stateMu.Lock()
 	defer r.stateMu.Unlock()
 	last, ok := r.monitorChecked[cluster]
-	return !ok || r.clock().Sub(last) >= poolerMonitorCheckInterval
+	if !ok {
+		return true
+	}
+	since := r.clock().Sub(last.at)
+	switch {
+	case last.failed:
+		return since >= poolerMonitorRetryInterval
+	case applied:
+		return since >= poolerMonitorCheckInterval
+	default:
+		return true
+	}
 }
 
-func (r *PoolerReconciler) markMonitorChecked(cluster types.UID) {
+// markMonitorChecked records an attempt on the primary and whether it failed.
+func (r *PoolerReconciler) markMonitorChecked(cluster types.UID, failed bool) {
 	r.stateMu.Lock()
 	defer r.stateMu.Unlock()
 	if r.monitorChecked == nil {
-		r.monitorChecked = map[types.UID]time.Time{}
+		r.monitorChecked = map[types.UID]poolerMonitorCheck{}
 	}
-	r.monitorChecked[cluster] = r.clock()
+	r.monitorChecked[cluster] = poolerMonitorCheck{at: r.clock(), failed: failed}
 }
 
 // passwordFingerprint identifies a password without revealing it. It is only

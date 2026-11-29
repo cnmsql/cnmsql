@@ -50,6 +50,7 @@ type fakePoolerControl struct {
 
 	users          []user.UserInfo
 	listUsersCalls int
+	listUsersErr   error
 	created        []user.CreateUserRequest
 	altered        []user.AlterUserRequest
 
@@ -60,9 +61,20 @@ type fakePoolerControl struct {
 	// applied maps a pod IP to the hash its /applied endpoint returns; a
 	// missing IP fails like an unreachable pod.
 	applied map[string]string
+
+	// onCall, when set, runs (without the lock) at the start of every call
+	// with the method name.
+	onCall func(method string)
+}
+
+func (f *fakePoolerControl) called(method string) {
+	if f.onCall != nil {
+		f.onCall(method)
+	}
 }
 
 func (f *fakePoolerControl) ListPoolerUsers(_ context.Context, _ *mysqlv1alpha1.Cluster, instance string) (*user.PoolerUsersResponse, error) {
+	f.called("ListPoolerUsers")
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.poolerUsersCalls = append(f.poolerUsersCalls, instance)
@@ -81,13 +93,18 @@ func (f *fakePoolerControl) ListPoolerUsers(_ context.Context, _ *mysqlv1alpha1.
 }
 
 func (f *fakePoolerControl) ListUsers(context.Context, *mysqlv1alpha1.Cluster, string) (*user.ListUsersResponse, error) {
+	f.called("ListUsers")
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.listUsersCalls++
+	if f.listUsersErr != nil {
+		return nil, f.listUsersErr
+	}
 	return &user.ListUsersResponse{Users: append([]user.UserInfo(nil), f.users...)}, nil
 }
 
 func (f *fakePoolerControl) CreateUser(_ context.Context, _ *mysqlv1alpha1.Cluster, _ string, req user.CreateUserRequest) error {
+	f.called("CreateUser")
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.created = append(f.created, req)
@@ -96,6 +113,7 @@ func (f *fakePoolerControl) CreateUser(_ context.Context, _ *mysqlv1alpha1.Clust
 }
 
 func (f *fakePoolerControl) AlterUser(_ context.Context, _ *mysqlv1alpha1.Cluster, _ string, req user.AlterUserRequest) error {
+	f.called("AlterUser")
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.altered = append(f.altered, req)
@@ -103,6 +121,7 @@ func (f *fakePoolerControl) AlterUser(_ context.Context, _ *mysqlv1alpha1.Cluste
 }
 
 func (f *fakePoolerControl) PoolerApplied(_ context.Context, podIP string) (string, error) {
+	f.called("PoolerApplied")
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if hash, ok := f.applied[podIP]; ok {
@@ -575,4 +594,93 @@ func TestHTTPControlClientPoolerApplied(t *testing.T) {
 	if _, err := c2.PoolerApplied(context.Background(), "10.1.2.3"); err == nil {
 		t.Error("PoolerApplied succeeded on a 503")
 	}
+}
+
+// Routing follows the operator's decision within one watch event (design 045
+// §4): status.servers and WriterAvailable are written before any call to the
+// primary or the pooler pods, which may be slow or failing.
+func TestPoolerRoutingPatchedBeforeControlCalls(t *testing.T) {
+	t.Parallel()
+	cluster := poolerTestCluster()
+	primary := poolerInstancePod("demo-1", rolePrimary, true)
+	r := poolerReconciler(t, basePooler(), cluster, primary, poolerProxyPod("pool-a", "10.0.0.1", true))
+	failing := errors.New("primary unreachable")
+	var mu sync.Mutex
+	var seen []string
+	control := &fakePoolerControl{listUsersErr: failing, poolerUsersErr: failing}
+	control.onCall = func(method string) {
+		got := getPooler(t, r)
+		cond := meta.FindStatusCondition(got.Status.Conditions, mysqlv1alpha1.PoolerConditionWriterAvailable)
+		mu.Lock()
+		defer mu.Unlock()
+		if len(got.Status.Servers) == 0 || cond == nil || cond.Status != metav1.ConditionTrue {
+			seen = append(seen, method)
+		}
+	}
+	r.ControlClient = control
+
+	reconcilePooler(t, r, basePooler())
+
+	if len(seen) > 0 {
+		t.Fatalf("control calls before the routing was written: %v", seen)
+	}
+	if control.listUsersCalls == 0 || len(control.poolerUsersCalls) == 0 {
+		t.Fatalf("expected the control client to be called (ListUsers %d, ListPoolerUsers %d)",
+			control.listUsersCalls, len(control.poolerUsersCalls))
+	}
+}
+
+// A primary that fails the monitor account check is not asked again on every
+// reconcile.
+func TestPoolerMonitorCheckFailureBacksOff(t *testing.T) {
+	t.Parallel()
+	cluster := poolerTestCluster()
+	r := poolerReconciler(t, basePooler(), cluster, poolerInstancePod("demo-1", rolePrimary, true))
+	clock := newTestClock(r)
+	control := &fakePoolerControl{listUsersErr: errors.New("primary unreachable")}
+	r.ControlClient = control
+
+	reconcilePooler(t, r, basePooler())
+	reconcilePooler(t, r, basePooler())
+	if control.listUsersCalls != 1 {
+		t.Fatalf("ListUsers calls = %d, want 1 within the backoff", control.listUsersCalls)
+	}
+	clock.Advance(poolerMonitorRetryInterval)
+	reconcilePooler(t, r, basePooler())
+	if control.listUsersCalls != 2 {
+		t.Fatalf("ListUsers calls = %d, want 2 after the backoff", control.listUsersCalls)
+	}
+}
+
+// The ready pooler pods are asked for their applied routing concurrently: one
+// slow pod must not add its timeout to every other pod's.
+func TestPoolerAppliedProbesConcurrent(t *testing.T) {
+	t.Parallel()
+	cluster := poolerTestCluster()
+	const pods = 3
+	objs := make([]client.Object, 0, 3+pods)
+	objs = append(objs, basePooler(), cluster, poolerInstancePod("demo-1", rolePrimary, true))
+	for i := range pods {
+		objs = append(objs, poolerProxyPod("pool-"+string(rune('a'+i)), "10.0.0."+string(rune('1'+i)), true))
+	}
+	r := poolerReconciler(t, objs...)
+	var inFlight sync.WaitGroup
+	inFlight.Add(pods)
+	all := make(chan struct{})
+	go func() { inFlight.Wait(); close(all) }()
+	control := &fakePoolerControl{}
+	control.onCall = func(method string) {
+		if method != "PoolerApplied" {
+			return
+		}
+		inFlight.Done()
+		select {
+		case <-all:
+		case <-time.After(5 * time.Second):
+			t.Error("PoolerApplied probes ran one after another")
+		}
+	}
+	r.ControlClient = control
+
+	reconcilePooler(t, r, basePooler())
 }

@@ -36,6 +36,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -55,6 +56,9 @@ const (
 	// poolerPendingResyncInterval is used while a ready pod runs a stale
 	// routing: pods report it over HTTP, which no watch sees.
 	poolerPendingResyncInterval = 5 * time.Second
+	// poolerMaxConcurrentReconciles lets one Pooler waiting on an unreachable
+	// primary or pod not hold back the routing of the others.
+	poolerMaxConcurrentReconciles = 4
 )
 
 // PoolerControlClient is what the Pooler controller needs from the instance
@@ -99,8 +103,15 @@ type PoolerReconciler struct {
 	stateMu sync.Mutex
 	// usersFetched is the last /pooler/users fetch per Pooler UID.
 	usersFetched map[types.UID]poolerUsersFetch
-	// monitorChecked is the last monitor account existence check per Cluster UID.
-	monitorChecked map[types.UID]time.Time
+	// monitorChecked is the last monitor account attempt per Cluster UID.
+	monitorChecked map[types.UID]poolerMonitorCheck
+}
+
+// poolerMonitorCheck is when the monitor account was last checked on the
+// primary, and whether that attempt failed.
+type poolerMonitorCheck struct {
+	at     time.Time
+	failed bool
 }
 
 // poolerUsersFetch is when the skipped users of a Pooler were last fetched,
@@ -152,6 +163,12 @@ func (r *PoolerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}
 	if err != nil {
 		return ctrl.Result{}, err
+	}
+
+	// Routing lags the operator's decision by one watch event (design 045
+	// §4), so it is written before anything that may wait on the network.
+	if err := r.patchPoolerRouting(ctx, pooler, cluster); err != nil {
+		return ctrl.Result{}, fmt.Errorf("update pooler routing: %w", err)
 	}
 
 	control := r.controlClient()
@@ -273,5 +290,9 @@ func (r *PoolerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.podMonitorAvailable {
 		b = b.Owns(&monitoringv1.PodMonitor{})
 	}
-	return b.Named("pooler").Complete(r)
+	// The reconciler's in-memory throttles are guarded by stateMu, and the
+	// control client is safe for concurrent use.
+	return b.Named("pooler").
+		WithOptions(controller.Options{MaxConcurrentReconciles: poolerMaxConcurrentReconciles}).
+		Complete(r)
 }
