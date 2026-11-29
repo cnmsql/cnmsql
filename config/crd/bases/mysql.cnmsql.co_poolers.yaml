@@ -1388,13 +1388,15 @@ spec:
                     not proxy.
                   properties:
                     host:
+                      description: Host is the account's host part, as in mysql.user.
                       type: string
                     name:
+                      description: Name is the account's user name.
                       type: string
                     reason:
                       description: |-
-                        Reason is one of HostNotWildcard, UnsupportedPlugin, Locked,
-                        CertificateRequired.
+                        Reason is why the account is not proxied: one of HostNotWildcard,
+                        UnsupportedPlugin, Locked, CertificateRequired.
                       type: string
                   required:
                   - host

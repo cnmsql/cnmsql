@@ -294,13 +294,16 @@ Listeners and query rules (`mysql_query_rules`, operator-owned):
 
 - **Port 3306 (main).** Users' `default_hostgroup` is the writer, with
   `transaction_persistent=1`. With `readWriteSplit.enabled`, two rules are
-  added on this port: `^SELECT .* FOR (UPDATE|SHARE)` → writer, then
+  added on this port: `^SELECT .* (FOR (UPDATE|SHARE)|LOCK IN SHARE MODE)`
+  → writer, then
   `^SELECT` → split-reader. Statements inside an explicit transaction stay on
   the writer (`transaction_persistent`), and ProxySQL pins a session to one
   backend when it uses temporary tables, locks or user variables. Without
   split, everything on this port goes to the writer.
 - **Port 3307 (read-only).** A `proxy_port=3307` rule sends everything to
-  the replica hostgroup. Apps that already choose their endpoint use it
+  the replica hostgroup. It is installed even with `readOnlyPort: false`
+  (which only drops the Service port): ProxySQL still listens there, and a
+  client reaching the pod IP must never fall through to the writer. Apps that already choose their endpoint use it
   without depending on query rules. Writes there fail on the replica's
   `super_read_only`, as they would through the `ro` Service.
 
@@ -451,8 +454,8 @@ to trigger an early sync. Accounts created in SQL wait for the next tick.
 - The operator pins a default (`defaultPoolerImage`, next to
   `defaultInstanceImage`), overridable by the operator flag `--pooler-image`
   and by `spec.imageName`. Renovate bumps both.
-- Minimum ProxySQL **3.0** (version read from `admin-version`) (3.0.13 verified). 2.6.2 introduced
-  `caching_sha2_password`, but 2.7.4 rejects MySQL 9's default `$A$00A$`
+- Minimum ProxySQL **3.0** (3.0.13 verified); the version is read from
+  `admin-version`. 2.6.2 introduced `caching_sha2_password`, but 2.7.4 rejects MySQL 9's default `$A$00A$`
   hashes (spike). The only workaround is lowering
   `caching_sha2_password_digest_rounds` to 5000 on the server, which this
   design does not take. The pinned default is the newest 3.0.x that passes

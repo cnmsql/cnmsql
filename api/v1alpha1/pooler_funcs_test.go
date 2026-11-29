@@ -173,7 +173,11 @@ func TestPoolerValidate(t *testing.T) {
 		})
 	}
 
-	for _, k := range []string{"mysql-default_authentication_plugin", "mysql-interfaces", "mysql-monitor_username", "mysql-monitor_password"} {
+	for _, k := range []string{
+		"mysql-default_authentication_plugin", "mysql-have_ssl", "mysql-interfaces",
+		"mysql-monitor_enabled", "mysql-monitor_username", "mysql-monitor_password",
+		"mysql-ssl_p2s_ca", "mysql-ssl_p2s_cert", "mysql-ssl_p2s_key",
+	} {
 		p := validPooler(func(p *Pooler) {
 			p.Spec.ProxySQL = &ProxySQLConfiguration{Parameters: map[string]string{k: "x"}}
 		})

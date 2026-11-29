@@ -19,6 +19,7 @@ package admin
 import (
 	"context"
 	"errors"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -75,31 +76,36 @@ func TestApplyServersRejectsUnknownHostgroup(t *testing.T) {
 	done(t, m)
 }
 
-func TestApplyRulesSplitAndReadOnly(t *testing.T) {
+func TestApplyRulesSplit(t *testing.T) {
 	a, m := newApplier(t)
 	m.ExpectExec("BEGIN").WillReturnResult(sqlmock.NewResult(0, 0))
 	m.ExpectExec(delRules).WillReturnResult(sqlmock.NewResult(0, 0))
-	ins := insRule
-	m.ExpectExec(ins).WithArgs(100, 6033, "^SELECT .* FOR (UPDATE|SHARE)", 10).WillReturnResult(sqlmock.NewResult(1, 1))
-	m.ExpectExec(ins).WithArgs(101, 6033, "^SELECT", 20).WillReturnResult(sqlmock.NewResult(1, 1))
-	m.ExpectExec(insRO).
+	m.ExpectExec(insRule).WithArgs(100, 6033, "^SELECT .* (FOR (UPDATE|SHARE)|LOCK IN SHARE MODE)", 10).
 		WillReturnResult(sqlmock.NewResult(1, 1))
+	m.ExpectExec(insRule).WithArgs(101, 6033, "^SELECT", 20).WillReturnResult(sqlmock.NewResult(1, 1))
+	m.ExpectExec(insRO).WillReturnResult(sqlmock.NewResult(1, 1))
 	m.ExpectExec("COMMIT").WillReturnResult(sqlmock.NewResult(0, 0))
 	m.ExpectExec("LOAD MYSQL QUERY RULES TO RUNTIME").WillReturnResult(sqlmock.NewResult(0, 0))
-	if err := a.ApplyRules(context.Background(), true, true); err != nil {
+	if err := a.ApplyRules(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}
 	done(t, m)
+}
 
-	a, m = newApplier(t)
-	m.ExpectExec("BEGIN").WillReturnResult(sqlmock.NewResult(0, 0))
-	m.ExpectExec(delRules).WillReturnResult(sqlmock.NewResult(0, 0))
-	m.ExpectExec("COMMIT").WillReturnResult(sqlmock.NewResult(0, 0))
-	m.ExpectExec("LOAD MYSQL QUERY RULES TO RUNTIME").WillReturnResult(sqlmock.NewResult(0, 0))
-	if err := a.ApplyRules(context.Background(), false, false); err != nil {
-		t.Fatal(err)
+// The locking-read rule must catch every locking SELECT form, and rule 101
+// only sees what it lets through.
+func TestLockingReadDigest(t *testing.T) {
+	re := regexp.MustCompile(lockingReadDigest)
+	for q, want := range map[string]bool{
+		"SELECT * FROM t WHERE id = ? FOR UPDATE":         true,
+		"SELECT * FROM t WHERE id = ? FOR SHARE":          true,
+		"SELECT * FROM t WHERE id = ? LOCK IN SHARE MODE": true,
+		"SELECT * FROM t WHERE id = ?":                    false,
+	} {
+		if got := re.MatchString(q); got != want {
+			t.Errorf("%q matched = %v, want %v", q, got, want)
+		}
 	}
-	done(t, m)
 }
 
 const (
@@ -148,6 +154,32 @@ func TestApplyUsersDiff(t *testing.T) {
 	})
 	if err != nil || n != 3 {
 		t.Fatalf("n=%d err=%v", n, err)
+	}
+	done(t, m)
+}
+
+// A driver error may echo the statement's arguments, the password hash among
+// them; the error returned (and logged by the caller) must not carry it.
+func TestApplyUsersRedactsWriteErrors(t *testing.T) {
+	const hash = "24412430303524DEADBEEF"
+	driverErr := errors.New("Error 1045: near 'UNHEX('" + hash + "')' syntax error")
+	a, m := newApplier(t)
+	m.ExpectQuery(selUsers).WillReturnRows(sqlmock.NewRows([]string{"username", "HEX(password)", "use_ssl"}))
+	m.ExpectExec("BEGIN").WillReturnResult(sqlmock.NewResult(0, 0))
+	m.ExpectExec(insUser).WithArgs("app", hash, 0).WillReturnError(driverErr)
+	m.ExpectExec("ROLLBACK").WillReturnResult(sqlmock.NewResult(0, 0))
+	_, err := a.ApplyUsers(context.Background(), []user.PoolerUser{{Name: "app", AuthenticationStringHex: hash}})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if strings.Contains(err.Error(), hash) || strings.Contains(err.Error(), "UNHEX") {
+		t.Fatalf("error leaks the statement or hash: %v", err)
+	}
+	if !strings.Contains(err.Error(), `"app"`) {
+		t.Fatalf("error does not name the user: %v", err)
+	}
+	if !errors.Is(err, driverErr) {
+		t.Fatalf("error does not wrap the driver error: %v", err)
 	}
 	done(t, m)
 }
@@ -282,14 +314,17 @@ func TestApplyUsersSSLOnlyChange(t *testing.T) {
 	done(t, m)
 }
 
-func TestApplyRulesReadOnlyOnly(t *testing.T) {
+// Rule 110 is installed whether or not the read-only Service port is
+// exposed: ProxySQL always listens on 6034, and a pod-IP client there must
+// never fall through to the writer default hostgroup.
+func TestApplyRulesReadOnlyPortAlwaysRoutesToReplicas(t *testing.T) {
 	a, m := newApplier(t)
 	m.ExpectExec("BEGIN").WillReturnResult(sqlmock.NewResult(0, 0))
 	m.ExpectExec(delRules).WillReturnResult(sqlmock.NewResult(0, 0))
 	m.ExpectExec(insRO).WillReturnResult(sqlmock.NewResult(1, 1))
 	m.ExpectExec("COMMIT").WillReturnResult(sqlmock.NewResult(0, 0))
 	m.ExpectExec("LOAD MYSQL QUERY RULES TO RUNTIME").WillReturnResult(sqlmock.NewResult(0, 0))
-	if err := a.ApplyRules(context.Background(), false, true); err != nil {
+	if err := a.ApplyRules(context.Background(), false); err != nil {
 		t.Fatal(err)
 	}
 	done(t, m)

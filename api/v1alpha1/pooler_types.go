@@ -230,10 +230,12 @@ type PoolerServer struct {
 
 // PoolerSkippedUser is a MySQL account the pooler does not proxy.
 type PoolerSkippedUser struct {
+	// Name is the account's user name.
 	Name string `json:"name"`
+	// Host is the account's host part, as in mysql.user.
 	Host string `json:"host"`
-	// Reason is one of HostNotWildcard, UnsupportedPlugin, Locked,
-	// CertificateRequired.
+	// Reason is why the account is not proxied: one of HostNotWildcard,
+	// UnsupportedPlugin, Locked, CertificateRequired.
 	Reason string `json:"reason"`
 }
 

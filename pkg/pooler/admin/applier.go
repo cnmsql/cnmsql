@@ -210,6 +210,8 @@ func (a *Applier) ApplyUsers(ctx context.Context, users []user.PoolerUser) (chan
 	}
 	wanted := map[string]bool{}
 	type op struct {
+		what string
+		user string
 		q    string
 		args []any
 	}
@@ -220,12 +222,13 @@ func (a *Applier) ApplyUsers(ctx context.Context, users []user.PoolerUser) (chan
 		cur, ok := existing[u.Name]
 		switch {
 		case !ok:
-			ops = append(ops, op{"INSERT INTO mysql_users (username, password, default_hostgroup, " +
+			ops = append(ops, op{"add", u.Name, "INSERT INTO mysql_users (username, password, default_hostgroup, " +
 				"transaction_persistent, use_ssl, active) VALUES (?, UNHEX(?), 10, 1, ?, 1)",
 				[]any{u.Name, h, b2i(u.RequireSSL)}})
 		case cur.hex != h || cur.ssl != u.RequireSSL:
-			ops = append(ops, op{"UPDATE mysql_users SET password = UNHEX(?), use_ssl = ?, default_hostgroup = 10, " +
-				"transaction_persistent = 1 WHERE username = ?",
+			ops = append(ops, op{"update", u.Name,
+				"UPDATE mysql_users SET password = UNHEX(?), use_ssl = ?, default_hostgroup = 10, " +
+					"transaction_persistent = 1 WHERE username = ?",
 				[]any{h, b2i(u.RequireSSL), u.Name}})
 		}
 	}
@@ -237,7 +240,7 @@ func (a *Applier) ApplyUsers(ctx context.Context, users []user.PoolerUser) (chan
 	}
 	sort.Strings(gone)
 	for _, name := range gone {
-		ops = append(ops, op{"DELETE FROM mysql_users WHERE username = ?", []any{name}})
+		ops = append(ops, op{"remove", name, "DELETE FROM mysql_users WHERE username = ?", []any{name}})
 	}
 	if len(ops) == 0 {
 		if a.usersDirty {
@@ -255,8 +258,10 @@ func (a *Applier) ApplyUsers(ctx context.Context, users []user.PoolerUser) (chan
 	}
 	defer t.rollback()
 	for _, o := range ops {
-		if err := t.exec(ctx, o.q, o.args...); err != nil {
-			return 0, err
+		// The driver error may echo the arguments, the password hash among
+		// them, and the caller logs it: report the user only.
+		if _, err := t.conn.ExecContext(ctx, o.q, o.args...); err != nil {
+			return 0, &userWriteError{what: o.what, user: o.user, err: err}
 		}
 	}
 	a.usersDirty = true
@@ -380,3 +385,18 @@ func (a *Applier) ReloadTLS(ctx context.Context) error {
 	defer a.mu.Unlock()
 	return a.exec(ctx, "PROXYSQL RELOAD TLS")
 }
+
+// userWriteError reports a failed write to mysql_users by user name only. Its
+// message never includes the driver error, which may carry the password hash;
+// Unwrap still exposes it to errors.Is and errors.As.
+type userWriteError struct {
+	what string
+	user string
+	err  error
+}
+
+func (e *userWriteError) Error() string {
+	return fmt.Sprintf("could not %s pooler user %q in mysql_users", e.what, e.user)
+}
+
+func (e *userWriteError) Unwrap() error { return e.err }

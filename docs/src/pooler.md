@@ -28,8 +28,10 @@ The Pooler creates a Service named after it with two ports:
 | 3306 | `rw` | The primary. With `readWriteSplit.enabled`, plain `SELECT` statements go to replicas instead. |
 | 3307 | `ro` | Ready replicas only, never the primary. Writes fail on the replica, as they do through the `ro` Service. |
 
-Set `spec.readOnlyPort: false` to drop port 3307 for a pooler that should only
-reach the primary. The ProxySQL admin port is never exposed.
+Set `spec.readOnlyPort: false` to drop port 3307 from the Service for a pooler
+that should only reach the primary. The pods still listen on it, and still send
+everything that arrives there to replicas only. The ProxySQL admin port is
+never exposed.
 
 ## A full example
 
@@ -101,7 +103,8 @@ Splitting is off by default: every query on port 3306 goes to the primary.
 With `spec.readWriteSplit.enabled: true`, port 3306 gets two rules, evaluated in
 order:
 
-1. `SELECT ... FOR UPDATE` and `SELECT ... FOR SHARE` go to the primary.
+1. `SELECT ... FOR UPDATE`, `SELECT ... FOR SHARE` and
+   `SELECT ... LOCK IN SHARE MODE` go to the primary.
 2. Any other `SELECT` goes to a replica.
 
 Everything else goes to the primary. Statements inside an explicit transaction
@@ -240,7 +243,10 @@ prints the routing table, pod readiness and skipped accounts.
 
 `spec.proxysql.parameters` sets ProxySQL global variables. Only `mysql-*`
 variables are accepted; `admin-*` variables and variables the operator owns
-are rejected by the webhook.
+are rejected by the webhook. The operator owns `mysql-interfaces`,
+`mysql-default_authentication_plugin`, `mysql-have_ssl`, `mysql-ssl_p2s_ca`,
+`mysql-ssl_p2s_cert`, `mysql-ssl_p2s_key`, `mysql-monitor_enabled`,
+`mysql-monitor_username` and `mysql-monitor_password`.
 
 A parameter you remove from the list keeps its current runtime value until the
 pooler pods restart. To go back to a default immediately, set it to that value

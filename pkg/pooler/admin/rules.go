@@ -31,10 +31,17 @@ const (
 	readOnlyPort = 6034
 )
 
+// lockingReadDigest matches the locking reads that must stay on the writer
+// when plain SELECTs are split to replicas.
+const lockingReadDigest = "^SELECT .* (FOR (UPDATE|SHARE)|LOCK IN SHARE MODE)"
+
 // ApplyRules rewrites the operator-owned query rules (ids 100-199) and loads
 // them. split routes plain SELECTs on the writer port to the split-reader
-// hostgroup; readOnlyPort routes everything on the read-only port to replicas.
-func (a *Applier) ApplyRules(ctx context.Context, split, readOnly bool) error {
+// hostgroup, keeping locking reads on the writer. Everything on the read-only
+// port goes to replicas, whether or not its Service port is exposed: ProxySQL
+// always listens there, and a client reaching the pod directly must never
+// fall through to the writer default hostgroup.
+func (a *Applier) ApplyRules(ctx context.Context, split bool) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	tx, err := a.begin(ctx)
@@ -50,20 +57,18 @@ func (a *Applier) ApplyRules(ctx context.Context, split, readOnly bool) error {
 	const ins = "INSERT INTO mysql_query_rules " +
 		"(rule_id, active, proxy_port, match_digest, destination_hostgroup, apply) VALUES (?, 1, ?, ?, ?, 1)"
 	if split {
-		if err := tx.exec(ctx, ins, 100, writerPort, "^SELECT .* FOR (UPDATE|SHARE)", hostgroupWriter); err != nil {
+		if err := tx.exec(ctx, ins, 100, writerPort, lockingReadDigest, hostgroupWriter); err != nil {
 			return err
 		}
 		if err := tx.exec(ctx, ins, 101, writerPort, "^SELECT", hostgroupSplitReader); err != nil {
 			return err
 		}
 	}
-	if readOnly {
-		q := fmt.Sprintf("INSERT INTO mysql_query_rules "+
-			"(rule_id, active, proxy_port, destination_hostgroup, apply) VALUES (110, 1, %d, %d, 1)",
-			readOnlyPort, hostgroupReplica)
-		if err := tx.exec(ctx, q); err != nil {
-			return err
-		}
+	q := fmt.Sprintf("INSERT INTO mysql_query_rules "+
+		"(rule_id, active, proxy_port, destination_hostgroup, apply) VALUES (110, 1, %d, %d, 1)",
+		readOnlyPort, hostgroupReplica)
+	if err := tx.exec(ctx, q); err != nil {
+		return err
 	}
 	if err := tx.commit(ctx); err != nil {
 		return err

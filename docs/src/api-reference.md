@@ -1792,9 +1792,9 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `name` _string_ |  |  |  |
-| `host` _string_ |  |  |  |
-| `reason` _string_ | Reason is one of HostNotWildcard, UnsupportedPlugin, Locked,<br />CertificateRequired. |  |  |
+| `name` _string_ | Name is the account's user name. |  |  |
+| `host` _string_ | Host is the account's host part, as in mysql.user. |  |  |
+| `reason` _string_ | Reason is why the account is not proxied: one of HostNotWildcard,<br />UnsupportedPlugin, Locked, CertificateRequired. |  |  |
 
 
 #### PoolerSpec

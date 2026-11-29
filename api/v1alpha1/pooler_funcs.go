@@ -36,6 +36,11 @@ var poolerOwnedParameters = map[string]bool{
 	"mysql-monitor_enabled":               true,
 	"mysql-monitor_username":              true,
 	"mysql-monitor_password":              true,
+	// The pooler's client certificate to mysqld: replacing it would bypass
+	// the Cluster's client CA wiring.
+	"mysql-ssl_p2s_ca":   true,
+	"mysql-ssl_p2s_cert": true,
+	"mysql-ssl_p2s_key":  true,
 }
 
 // IsPoolerOwnedParameter reports whether a ProxySQL variable is set by the

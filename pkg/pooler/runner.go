@@ -395,7 +395,7 @@ func (r *runner) applyRouting(ctx context.Context, p *v1alpha1.Pooler) error {
 	if err := r.applier.ApplyServers(ctx, p.Status.Servers); err != nil {
 		return err
 	}
-	if err := r.applier.ApplyRules(ctx, p.SplitEnabled(), p.ReadOnlyPortEnabled()); err != nil {
+	if err := r.applier.ApplyRules(ctx, p.SplitEnabled()); err != nil {
 		return err
 	}
 	var params map[string]string
