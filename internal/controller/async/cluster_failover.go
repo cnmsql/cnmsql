@@ -26,6 +26,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -97,6 +98,9 @@ func (r *Reconciler) ReconcileFailover(
 	if switchoverInFlight(cluster, observed, knownDiverged, targetHoldsLease) {
 		return topology.FailoverResult{}, nil
 	}
+	// What the guard above judged, for confirmFailoverDecision: later status
+	// patches in this pass copy the live status back over cluster.Status.
+	decided := primaryRoles{current: cluster.Status.CurrentPrimary, target: cluster.Status.TargetPrimary}
 
 	// spec.enableFailover=false fences the whole emergency path: whoever holds
 	// the primary role keeps it. The refusal must not claim the pass (see the
@@ -199,13 +203,8 @@ func (r *Reconciler) ReconcileFailover(
 		}, nil
 	}
 
-	lease, err := r.PrimaryLeaseStatus(ctx, cluster, observed.PrimaryName)
-	if err != nil {
-		return topology.FailoverResult{Handled: true}, err
-	}
-	if lease.Held {
-		reason := fmt.Sprintf("Primary lease still held by %s; waiting for expiry", observed.PrimaryName)
-		return phaseResult(lease.RetryAfter, topology.PhaseDegraded, reason), nil
+	if wait, err := r.holdBeforeFence(ctx, cluster, observed.PrimaryName, decided); wait != nil || err != nil {
+		return ptr.Deref(wait, topology.FailoverResult{Handled: true}), err
 	}
 	if err := r.fenceInstancePod(ctx, cluster, observed.PrimaryName); err != nil {
 		return topology.FailoverResult{Handled: true}, fmt.Errorf("fence old primary %s: %w", observed.PrimaryName, err)
@@ -382,6 +381,71 @@ func phaseResult(requeueAfter time.Duration, phase, reason string) topology.Fail
 			Progressing: true,
 		},
 	}
+}
+
+// holdBeforeFence runs the last checks before the failover fences the old
+// primary: its lease must have lapsed, and the decision must still hold
+// against the live Cluster (see confirmFailoverDecision). A non-nil result is
+// the pass's answer while either holds the failover back.
+func (r *Reconciler) holdBeforeFence(
+	ctx context.Context,
+	cluster *mysqlv1alpha1.Cluster,
+	primary string,
+	decided primaryRoles,
+) (*topology.FailoverResult, error) {
+	lease, err := r.PrimaryLeaseStatus(ctx, cluster, primary)
+	if err != nil {
+		return nil, err
+	}
+	if lease.Held {
+		reason := fmt.Sprintf("Primary lease still held by %s; waiting for expiry", primary)
+		return new(phaseResult(lease.RetryAfter, topology.PhaseDegraded, reason)), nil
+	}
+	moved, err := r.confirmFailoverDecision(ctx, cluster, decided)
+	if err != nil || !moved {
+		return nil, err
+	}
+	return &topology.FailoverResult{Handled: true, RequeueAfter: time.Second}, nil
+}
+
+// primaryRoles is the primary role a failover decision was made against.
+type primaryRoles struct{ current, target string }
+
+// confirmFailoverDecision re-reads the Cluster past the cache before the
+// failover fences the primary, and reports whether the primary change it was
+// about to start has already been claimed.
+//
+// Every guard above judged the Cluster the reconcile read from the informer
+// cache, and that copy can trail a status write the previous pass made. A node
+// drain hits that window reliably: the drain-switchover pass records
+// targetPrimary while the primary is still up, the kubelet stops the primary a
+// moment later, and the next pass sees an unreachable primary on a Cluster
+// whose targetPrimary has not reached the cache yet, so switchoverInFlight
+// cannot see the handoff and an emergency failover lands on top of it.
+//
+// A primary role that moved since the read means some other pass owns the
+// change. The live status is copied over and the pass yields; the next one
+// decides from a cache that has caught up.
+func (r *Reconciler) confirmFailoverDecision(
+	ctx context.Context,
+	cluster *mysqlv1alpha1.Cluster,
+	decided primaryRoles,
+) (bool, error) {
+	reader := client.Reader(r.client)
+	if r.apiReader != nil {
+		reader = r.apiReader
+	}
+	live := &mysqlv1alpha1.Cluster{}
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(cluster), live); err != nil {
+		return false, err
+	}
+	if live.Status.TargetPrimary == decided.target && live.Status.CurrentPrimary == decided.current {
+		return false, nil
+	}
+	logf.FromContext(ctx).Info("Primary change started since the Cluster was read; deferring failover",
+		"currentPrimary", live.Status.CurrentPrimary, "targetPrimary", live.Status.TargetPrimary)
+	live.Status.DeepCopyInto(&cluster.Status)
+	return true, nil
 }
 
 func (r *Reconciler) fenceInstancePod(ctx context.Context, cluster *mysqlv1alpha1.Cluster, name string) error {
