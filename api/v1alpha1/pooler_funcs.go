@@ -22,6 +22,11 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation/field"
 )
 
+// PoolerLabelName is the label the operator stamps on every resource owned by
+// a Pooler, carrying the Pooler's name as its value. It selects the ProxySQL
+// pods of a Pooler.
+const PoolerLabelName = "mysql.cnmsql.co/pooler"
+
 // poolerOwnedParameters are the ProxySQL variables the operator sets itself
 // and users may not override.
 var poolerOwnedParameters = map[string]bool{

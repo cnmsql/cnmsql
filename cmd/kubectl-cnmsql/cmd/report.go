@@ -144,6 +144,7 @@ type clusterReport struct {
 	backups   mysqlv1alpha1.BackupList
 	scheduled mysqlv1alpha1.ScheduledBackupList
 	restores  mysqlv1alpha1.LogicalRestoreList
+	poolers   mysqlv1alpha1.PoolerList
 }
 
 func (cr clusterReport) writeToZip(zipper *zip.Writer, format plugin.ReportFormat, folder string) error {
@@ -165,6 +166,7 @@ func (cr clusterReport) writeToZip(zipper *zip.Writer, format plugin.ReportForma
 		{cr.backups, "backups"},
 		{cr.scheduled, "scheduledbackups"},
 		{cr.restores, "logicalrestores"},
+		{cr.poolers, "poolers"},
 	}
 	for _, o := range objects {
 		if err := plugin.AddContentToZip(o.content, o.name, manifests, format, zipper); err != nil {
@@ -223,17 +225,24 @@ func runReportCluster(
 	_ = env.Client.List(ctx, &restores, ns)
 	filterRestoresByCluster(&restores, clusterName)
 
+	var poolers mysqlv1alpha1.PoolerList
+	_ = env.Client.List(ctx, &poolers, ns)
+	filterPoolersByCluster(&poolers, clusterName)
+
 	rep := clusterReport{
 		cluster: *cluster, pods: pods, jobs: jobs, pvcs: pvcs,
 		services: services, pdbs: pdbs, events: events, backups: backups, scheduled: scheduled,
-		restores: restores,
+		restores: restores, poolers: poolers,
 	}
 	sections := []plugin.ZipFileWriter{
 		func(z *zip.Writer, folder string) error { return rep.writeToZip(z, format, folder) },
 	}
 	if includeLogs {
 		sections = append(sections, func(z *zip.Writer, folder string) error {
-			return streamClusterLogsToZip(ctx, env, clusterName, cluster.Namespace, folder, logTimeStamp, z)
+			if err := streamClusterLogsToZip(ctx, env, clusterName, cluster.Namespace, folder, logTimeStamp, z); err != nil {
+				return err
+			}
+			return streamPoolerLogsToZip(ctx, env, poolers.Items, folder, logTimeStamp, z)
 		})
 	}
 	if err := plugin.WriteZippedReport(sections, file, plugin.ReportName("cluster", now, clusterName)); err != nil {
@@ -271,6 +280,46 @@ func filterRestoresByCluster(list *mysqlv1alpha1.LogicalRestoreList, clusterName
 		}
 	}
 	list.Items = kept
+}
+
+func filterPoolersByCluster(list *mysqlv1alpha1.PoolerList, clusterName string) {
+	kept := list.Items[:0]
+	for i := range list.Items {
+		if list.Items[i].Spec.Cluster.Name == clusterName {
+			kept = append(kept, list.Items[i])
+		}
+	}
+	list.Items = kept
+}
+
+// streamPoolerLogsToZip writes the proxysql container log of every pod of the
+// given Poolers. Poolers do not carry the cluster label, so their pods are
+// found through the pooler label.
+func streamPoolerLogsToZip(
+	ctx context.Context, env *plugin.Env, poolers []mysqlv1alpha1.Pooler, folder string,
+	logTimeStamp bool, zipper *zip.Writer,
+) error {
+	logsFolder := path.Join(folder, "logs")
+	for i := range poolers {
+		var pods corev1.PodList
+		if err := env.Client.List(ctx, &pods, client.InNamespace(poolers[i].Namespace),
+			client.MatchingLabels{mysqlv1alpha1.PoolerLabelName: poolers[i].Name}); err != nil {
+			_, _ = fmt.Fprintf(plugin.Out, "WARNING: could not list pods of pooler %q: %v\n", poolers[i].Name, err)
+			continue
+		}
+		for j := range pods.Items {
+			name := pods.Items[j].Name
+			writer, err := zipper.Create(path.Join(logsFolder, name) + ".log")
+			if err != nil {
+				return err
+			}
+			opts := &corev1.PodLogOptions{Container: "proxysql", Timestamps: logTimeStamp}
+			if err := copyPodLogs(ctx, env, poolers[i].Namespace, name, opts, writer); err != nil {
+				_, _ = fmt.Fprintf(plugin.Out, "WARNING: could not get logs for %q: %v\n", name, err)
+			}
+		}
+	}
+	return nil
 }
 
 func streamClusterLogsToZip(

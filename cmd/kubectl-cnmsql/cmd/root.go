@@ -76,6 +76,7 @@ func NewRootCommand() *cobra.Command {
 		newRestoreCommand(),
 		newMaintenanceCommand(),
 		newDestroyCommand(),
+		newPoolerCommand(),
 	}
 	for _, c := range clusterCmds {
 		c.GroupID = groupCluster

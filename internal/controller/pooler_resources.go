@@ -50,7 +50,7 @@ const (
 	poolerReadOnlyPort  = 3307 // container listens 6034
 	poolerHealthPort    = 8081
 	poolerMetricsPort   = 6070 // ProxySQL REST /metrics
-	poolerLabel         = "mysql.cnmsql.co/pooler"
+	poolerLabel         = mysqlv1alpha1.PoolerLabelName
 
 	// ProxySQL's own listeners inside the pod. The admin interface (6032) is
 	// bound to 127.0.0.1 by the manager and never exposed.
