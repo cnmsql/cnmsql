@@ -195,24 +195,32 @@ var _ = Describe("Pooler", Ordered, Label("feature"), func() {
 		Expect(target).NotTo(BeEmpty())
 
 		By("starting a write loop through the main port")
-		loop := fmt.Sprintf(`rm -f /tmp/stop /tmp/loop.log
-( while [ ! -f /tmp/stop ]; do
-    if MYSQL_PWD=%s mysql -h %s -P3306 -u%s --ssl-mode=REQUIRED --connect-timeout=3 -N \
-        -e "INSERT INTO %s (host) VALUES (@@hostname)" >/dev/null 2>&1; then
-      echo "$(date +%%s%%3N) ok" >> /tmp/loop.log
-    else
-      echo "$(date +%%s%%3N) err" >> /tmp/loop.log
-    fi
-    sleep 0.2
-  done ) >/dev/null 2>&1 &`, userPass, pooler, userCR, loopTable)
-		// The tenant needs INSERT only; the table was created by root.
-		_, err := kubectl("exec", client, "-n", testNamespace, "--", "sh", "-c", loop)
+		loop := fmt.Sprintf(`rm -f /tmp/stop /tmp/loop.log /tmp/loop.done
+cat > /tmp/loop.sh <<'LOOP'
+while [ ! -f /tmp/stop ]; do
+  if mysql -h %s -P3306 -u%s --ssl-mode=REQUIRED --connect-timeout=3 -N \
+      -e "INSERT INTO %s (host) VALUES (@@hostname)" >/dev/null 2>&1; then
+    echo "$(date +%%s%%3N) ok" >> /tmp/loop.log
+  else
+    echo "$(date +%%s%%3N) err" >> /tmp/loop.log
+  fi
+  sleep 0.2
+done
+touch /tmp/loop.done
+LOOP
+MYSQL_PWD=%s setsid bash /tmp/loop.sh </dev/null >/dev/null 2>&1 &`, pooler, userCR, loopTable, userPass)
+		_, err := kubectl("exec", client, "-n", testNamespace, "--", "bash", "-c", loop)
 		Expect(err).NotTo(HaveOccurred())
+		loopLog := func() string {
+			out, _ := kubectl("exec", client, "-n", testNamespace, "--", "cat", "/tmp/loop.log")
+			return out
+		}
 		Eventually(func() string {
 			out, _ := kubectl("exec", client, "-n", testNamespace, "--", "sh", "-c",
 				"grep -c ' ok$' /tmp/loop.log || true")
 			return strings.TrimSpace(out)
-		}, e2eTimeout(60*time.Second), 2*time.Second).ShouldNot(Or(Equal("0"), BeEmpty()))
+		}, e2eTimeout(60*time.Second), 2*time.Second).ShouldNot(Or(Equal("0"), BeEmpty()),
+			func() string { return "loop log:\n" + loopLog() })
 
 		By("switching over to " + target)
 		requestSwitchoverIn(testNamespace, cluster, target)
@@ -233,9 +241,11 @@ var _ = Describe("Pooler", Ordered, Label("feature"), func() {
 		By("stopping the loop and measuring the longest write gap")
 		_, err = kubectl("exec", client, "-n", testNamespace, "--", "touch", "/tmp/stop")
 		Expect(err).NotTo(HaveOccurred())
-		time.Sleep(5 * time.Second)
-		raw, err := kubectl("exec", client, "-n", testNamespace, "--", "cat", "/tmp/loop.log")
-		Expect(err).NotTo(HaveOccurred())
+		Eventually(func() error {
+			_, err := kubectl("exec", client, "-n", testNamespace, "--", "test", "-f", "/tmp/loop.done")
+			return err
+		}, e2eTimeout(time.Minute), time.Second).Should(Succeed(), "the write loop did not exit")
+		raw := loopLog()
 
 		var last int64
 		var longest time.Duration
@@ -257,8 +267,9 @@ var _ = Describe("Pooler", Ordered, Label("feature"), func() {
 			}
 			last = ms
 		}
-		Expect(oks).To(BeNumerically(">", 10), "the loop barely wrote:\n%s", raw)
-		Expect(longest).To(BeNumerically("<", maxGap), "longest gap between successful writes")
+		Expect(oks).To(BeNumerically(">", 10), "the loop barely wrote; loop log:\n%s", raw)
+		Expect(longest).To(BeNumerically("<", maxGap),
+			"longest gap between successful writes; loop log:\n%s", raw)
 
 		By("verifying writes landed on the new primary")
 		rootPass := secretPassword(cluster + "-root")
