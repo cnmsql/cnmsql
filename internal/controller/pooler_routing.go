@@ -47,8 +47,9 @@ func switchoverInProgress(cluster *mysqlv1alpha1.Cluster) bool {
 // replica cluster; OFFLINE_HARD while fenced or being switched away from, so
 // ProxySQL drops its backend connections; OFFLINE_SOFT when merely not Ready.
 // A replica cluster has an empty writer hostgroup. The split-reader hostgroup
-// carries the primary (weight 1) only while it is Ready, unfenced and not being switched away from, including in a replica cluster (where it is never in the writer hostgroup). Pods that are
-// gone or being deleted are not listed.
+// carries the primary (weight 1) only while it is Ready, unfenced and not being
+// switched away from, including in a replica cluster (where it is never in the
+// writer hostgroup). Pods that are gone or being deleted are not listed.
 func computePoolerServers(cluster *mysqlv1alpha1.Cluster, pods []corev1.Pod) []mysqlv1alpha1.PoolerServer {
 	current := cluster.Status.CurrentPrimary
 	switchover := switchoverInProgress(cluster)

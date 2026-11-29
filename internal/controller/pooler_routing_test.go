@@ -95,6 +95,20 @@ func TestComputePoolerServers(t *testing.T) {
 	fencedReplicaCluster := replicaCluster.DeepCopy()
 	fencedReplicaCluster.Status.FencedInstances = []string{"c-1"}
 
+	grCluster := routingCluster("c-2", "c-2")
+	grCluster.Spec.Replication = &mysqlv1alpha1.ReplicationConfiguration{Mode: mysqlv1alpha1.ReplicationModeGroupReplication}
+	grPods := []corev1.Pod{
+		routingPod("c-1", roleReplica, true),
+		routingPod("c-2", rolePrimary, true),
+		routingPod("c-3", roleReplica, true),
+	}
+	stalePods := threePods() // c-1 still labelled primary
+	replicaNotReady := replicaCluster.DeepCopy()
+	replicaNotReadyPods := threePods()
+	replicaNotReadyPods[0] = routingPod("c-1", rolePrimary, false)
+	replicaSwitchover := routingCluster("c-1", "c-2")
+	replicaSwitchover.Spec.Replica = replicaCluster.Spec.Replica
+
 	tests := []struct {
 		name    string
 		cluster *mysqlv1alpha1.Cluster
@@ -155,6 +169,24 @@ func TestComputePoolerServers(t *testing.T) {
 		{"replica cluster primary fenced", fencedReplicaCluster, threePods(), []mysqlv1alpha1.PoolerServer{
 			srv(rp, "c-2", on, 1000), srv(rp, "c-3", on, 1000),
 			srv(sr, "c-2", on, 1000), srv(sr, "c-3", on, 1000),
+		}},
+		{"replica cluster primary not ready", replicaNotReady, replicaNotReadyPods, []mysqlv1alpha1.PoolerServer{
+			srv(rp, "c-2", on, 1000), srv(rp, "c-3", on, 1000),
+			srv(sr, "c-2", on, 1000), srv(sr, "c-3", on, 1000),
+		}},
+		{"replica cluster switchover", replicaSwitchover, threePods(), []mysqlv1alpha1.PoolerServer{
+			srv(rp, "c-2", on, 1000), srv(rp, "c-3", on, 1000),
+			srv(sr, "c-2", on, 1000), srv(sr, "c-3", on, 1000),
+		}},
+		{"group replication", grCluster, grPods, []mysqlv1alpha1.PoolerServer{
+			srv(rp, "c-1", on, 1000), srv(rp, "c-3", on, 1000),
+			srv(sr, "c-1", on, 1000), srv(sr, "c-2", on, 1), srv(sr, "c-3", on, 1000),
+			srv(w, "c-2", on, 1),
+		}},
+		{"stale primary label", routingCluster("c-2", "c-2"), stalePods, []mysqlv1alpha1.PoolerServer{
+			srv(rp, "c-3", on, 1000),
+			srv(sr, "c-2", on, 1), srv(sr, "c-3", on, 1000),
+			srv(w, "c-2", on, 1),
 		}},
 		{"no pods", routingCluster("c-1", "c-1"), nil, nil},
 		{"empty current primary", routingCluster("", ""), []corev1.Pod{routingPod("c-2", roleReplica, true)},
