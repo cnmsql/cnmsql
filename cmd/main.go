@@ -28,6 +28,7 @@ import (
 	mysqlv1alpha1 "github.com/cnmsql/cnmsql/api/v1alpha1"
 	"github.com/cnmsql/cnmsql/internal/cmd/manager/bootstrap"
 	"github.com/cnmsql/cnmsql/internal/cmd/manager/instance"
+	"github.com/cnmsql/cnmsql/internal/cmd/manager/pooler"
 	"github.com/cnmsql/cnmsql/internal/controller"
 	webhookv1alpha1 "github.com/cnmsql/cnmsql/internal/webhook/v1alpha1"
 	mysqlconfig "github.com/cnmsql/cnmsql/pkg/management/mysql/config"
@@ -328,6 +329,7 @@ func main() {
 
 	root.AddCommand(bootstrap.NewCommand())
 	root.AddCommand(instance.NewCommand())
+	root.AddCommand(pooler.NewCommand())
 
 	if err := root.Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, "command failed:", err)

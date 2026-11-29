@@ -40,7 +40,7 @@ import (
 
 // poolerSyncUsersAnnotation is bumped on a Pooler when a DatabaseUser of its
 // Cluster changes; the in-pod manager watches its Pooler and syncs users early.
-const poolerSyncUsersAnnotation = "mysql.cnmsql.co/sync-users"
+const poolerSyncUsersAnnotation = pooler.SyncUsersAnnotation
 
 // poolerClusterIndex indexes Poolers by the Cluster they front.
 const poolerClusterIndex = ".spec.cluster.name"

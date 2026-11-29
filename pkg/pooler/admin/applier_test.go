@@ -233,7 +233,7 @@ func TestSetPaused(t *testing.T) {
 
 func TestVersionParse(t *testing.T) {
 	a, m := newApplier(t)
-	m.ExpectQuery("SELECT @@version").WillReturnRows(sqlmock.NewRows([]string{"v"}).AddRow("3.0.13-613-ge49994f"))
+	m.ExpectQuery(versionQuery).WillReturnRows(sqlmock.NewRows([]string{"v"}).AddRow("3.0.13-613-ge49994f"))
 	ma, mi, p, err := a.Version(context.Background())
 	if err != nil || ma != 3 || mi != 0 || p != 13 {
 		t.Fatalf("%d.%d.%d %v", ma, mi, p, err)

@@ -109,12 +109,17 @@ func (a *Applier) load(ctx context.Context, what string) error {
 	return a.exec(ctx, "LOAD MYSQL "+what+" TO RUNTIME")
 }
 
+// versionQuery reads the ProxySQL version from the read-only admin-version
+// variable of the admin interface. SELECT @@version is not relied on: what it
+// returns there is not documented as ProxySQL's own version.
+const versionQuery = "SELECT variable_value FROM global_variables WHERE variable_name = 'admin-version'"
+
 // Version returns the ProxySQL version, e.g. 3.0.13-613-ge49994f -> 3, 0, 13.
 func (a *Applier) Version(ctx context.Context) (major, minor, patch int, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	var v string
-	if err = a.DB.QueryRowContext(ctx, "SELECT @@version").Scan(&v); err != nil {
+	if err = a.DB.QueryRowContext(ctx, versionQuery).Scan(&v); err != nil {
 		return 0, 0, 0, fmt.Errorf("reading ProxySQL version: %w", err)
 	}
 	core, _, _ := strings.Cut(strings.TrimPrefix(v, "v"), "-")
