@@ -92,6 +92,9 @@ func TestComputePoolerServers(t *testing.T) {
 	replicaCluster := routingCluster("c-1", "c-1")
 	replicaCluster.Spec.Replica = &mysqlv1alpha1.ReplicaClusterConfiguration{Enabled: new(true)}
 
+	fencedReplicaCluster := replicaCluster.DeepCopy()
+	fencedReplicaCluster.Status.FencedInstances = []string{"c-1"}
+
 	tests := []struct {
 		name    string
 		cluster *mysqlv1alpha1.Cluster
@@ -146,6 +149,10 @@ func TestComputePoolerServers(t *testing.T) {
 			srv(w, "c-1", so, 1),
 		}},
 		{"replica cluster", replicaCluster, threePods(), []mysqlv1alpha1.PoolerServer{
+			srv(rp, "c-2", on, 1000), srv(rp, "c-3", on, 1000),
+			srv(sr, "c-1", on, 1), srv(sr, "c-2", on, 1000), srv(sr, "c-3", on, 1000),
+		}},
+		{"replica cluster primary fenced", fencedReplicaCluster, threePods(), []mysqlv1alpha1.PoolerServer{
 			srv(rp, "c-2", on, 1000), srv(rp, "c-3", on, 1000),
 			srv(sr, "c-2", on, 1000), srv(sr, "c-3", on, 1000),
 		}},
