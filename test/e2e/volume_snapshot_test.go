@@ -82,6 +82,10 @@ func volumeSnapshotSpecs(f forkFlavor, prefix string) {
 		ns = createTestNamespace(prefix)
 		setupObjectStore()
 		DeferCleanup(teardownObjectStore)
+		// The point-in-time spec reads the archive index to know its target is
+		// covered before it recovers to it.
+		setupS3Client()
+		DeferCleanup(teardownS3Client)
 
 		By("creating an archiving source cluster on CSI volumes")
 		manifest := snapshotClusterManifest(f, source, "", 2)
