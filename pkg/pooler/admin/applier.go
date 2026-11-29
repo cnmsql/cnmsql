@@ -1,0 +1,298 @@
+/*
+Copyright 2026 The CNMSQL - CloudNative for MySQL Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package admin writes the operator's routing table, query rules, users and
+// variables into ProxySQL through its admin interface (127.0.0.1:6032).
+//
+// The admin interface speaks the MySQL protocol but is not MySQL: statements
+// are kept simple, one per Exec. The connection should use
+// interpolateParams=true, as the admin interface does not do server-side
+// prepared statements. Nothing is ever SAVEd to disk; the in-pod manager
+// re-applies the state on every start.
+package admin
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/cnmsql/cnmsql/api/v1alpha1"
+	"github.com/cnmsql/cnmsql/pkg/management/mysql/user"
+)
+
+const (
+	hostgroupWriter      = 10
+	hostgroupSplitReader = 20
+	hostgroupReplica     = 30
+)
+
+var variableName = regexp.MustCompile(`^[a-z]+-[a-z0-9_]+$`)
+
+// Applier applies state to a ProxySQL admin interface.
+type Applier struct{ DB *sql.DB }
+
+type tx struct {
+	conn *sql.Conn
+	done bool
+}
+
+// A single connection is needed so BEGIN/COMMIT apply to the same session.
+func (a *Applier) begin(ctx context.Context) (*tx, error) {
+	conn, err := a.DB.Conn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("getting admin connection: %w", err)
+	}
+	t := &tx{conn: conn}
+	if err := t.exec(ctx, "BEGIN"); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return t, nil
+}
+
+func (t *tx) exec(ctx context.Context, q string, args ...any) error {
+	if _, err := t.conn.ExecContext(ctx, q, args...); err != nil {
+		return fmt.Errorf("executing %q: %w", q, err)
+	}
+	return nil
+}
+
+func (t *tx) commit(ctx context.Context) error {
+	if err := t.exec(ctx, "COMMIT"); err != nil {
+		return err
+	}
+	t.done = true
+	return nil
+}
+
+// rollback is deferred; it is a no-op after a successful commit.
+func (t *tx) rollback() {
+	if !t.done {
+		_, _ = t.conn.ExecContext(context.Background(), "ROLLBACK")
+	}
+	_ = t.conn.Close()
+}
+
+func (a *Applier) exec(ctx context.Context, q string, args ...any) error {
+	if _, err := a.DB.ExecContext(ctx, q, args...); err != nil {
+		return fmt.Errorf("executing %q: %w", q, err)
+	}
+	return nil
+}
+
+func (a *Applier) load(ctx context.Context, what string) error {
+	return a.exec(ctx, "LOAD MYSQL "+what+" TO RUNTIME")
+}
+
+// Version returns the ProxySQL version, e.g. 3.0.13-613-ge49994f -> 3, 0, 13.
+func (a *Applier) Version(ctx context.Context) (major, minor, patch int, err error) {
+	var v string
+	if err = a.DB.QueryRowContext(ctx, "SELECT @@version").Scan(&v); err != nil {
+		return 0, 0, 0, fmt.Errorf("reading ProxySQL version: %w", err)
+	}
+	core, _, _ := strings.Cut(strings.TrimPrefix(v, "v"), "-")
+	parts := strings.Split(core, ".")
+	if len(parts) != 3 {
+		return 0, 0, 0, fmt.Errorf("unexpected ProxySQL version %q", v)
+	}
+	nums := make([]int, 3)
+	for i, p := range parts {
+		if nums[i], err = strconv.Atoi(p); err != nil {
+			return 0, 0, 0, fmt.Errorf("unexpected ProxySQL version %q", v)
+		}
+	}
+	return nums[0], nums[1], nums[2], nil
+}
+
+// ApplyServers replaces mysql_servers with the given routing table.
+func (a *Applier) ApplyServers(ctx context.Context, servers []v1alpha1.PoolerServer) error {
+	ids := map[string]int{
+		v1alpha1.PoolerHostgroupWriter:      hostgroupWriter,
+		v1alpha1.PoolerHostgroupSplitReader: hostgroupSplitReader,
+		v1alpha1.PoolerHostgroupReplica:     hostgroupReplica,
+	}
+	for _, s := range servers {
+		if _, ok := ids[s.Hostgroup]; !ok {
+			return fmt.Errorf("unknown hostgroup %q for instance %q", s.Hostgroup, s.Instance)
+		}
+	}
+	t, err := a.begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer t.rollback()
+	if err := t.exec(ctx, "DELETE FROM mysql_servers"); err != nil {
+		return err
+	}
+	for _, s := range servers {
+		if err := t.exec(ctx,
+			"INSERT INTO mysql_servers (hostgroup_id, hostname, port, status, weight, use_ssl) VALUES (?, ?, ?, ?, ?, 1)",
+			ids[s.Hostgroup], s.Host, s.Port, s.State, s.Weight); err != nil {
+			return err
+		}
+	}
+	if err := t.commit(ctx); err != nil {
+		return err
+	}
+	return a.load(ctx, "SERVERS")
+}
+
+// ApplyUsers reconciles mysql_users with the given accounts and returns the
+// number of rows inserted, updated or deleted. A row whose hash and use_ssl
+// already match is left alone: rewriting it would drop ProxySQL's cached
+// clear-text password and force clients back to a TLS first login.
+func (a *Applier) ApplyUsers(ctx context.Context, users []user.PoolerUser) (changed int, err error) {
+	rows, err := a.DB.QueryContext(ctx, "SELECT username, HEX(password), use_ssl FROM mysql_users")
+	if err != nil {
+		return 0, fmt.Errorf("reading mysql_users: %w", err)
+	}
+	type row struct {
+		hex string
+		ssl bool
+	}
+	existing := map[string]row{}
+	for rows.Next() {
+		var name, hex string
+		var ssl int
+		if err := rows.Scan(&name, &hex, &ssl); err != nil {
+			_ = rows.Close()
+			return 0, fmt.Errorf("scanning mysql_users: %w", err)
+		}
+		existing[name] = row{strings.ToUpper(hex), ssl != 0}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, fmt.Errorf("reading mysql_users: %w", err)
+	}
+	_ = rows.Close()
+
+	b2i := func(b bool) int {
+		if b {
+			return 1
+		}
+		return 0
+	}
+	wanted := map[string]bool{}
+	type op struct {
+		q    string
+		args []any
+	}
+	var ops []op
+	for _, u := range users {
+		wanted[u.Name] = true
+		h := strings.ToUpper(u.AuthenticationStringHex)
+		cur, ok := existing[u.Name]
+		switch {
+		case !ok:
+			ops = append(ops, op{"INSERT INTO mysql_users (username, password, default_hostgroup, " +
+				"transaction_persistent, use_ssl, active) VALUES (?, UNHEX(?), 10, 1, ?, 1)",
+				[]any{u.Name, h, b2i(u.RequireSSL)}})
+		case cur.hex != h || cur.ssl != u.RequireSSL:
+			ops = append(ops, op{"UPDATE mysql_users SET password = UNHEX(?), use_ssl = ?, default_hostgroup = 10, " +
+				"transaction_persistent = 1 WHERE username = ?",
+				[]any{h, b2i(u.RequireSSL), u.Name}})
+		}
+	}
+	var gone []string
+	for name := range existing {
+		if !wanted[name] {
+			gone = append(gone, name)
+		}
+	}
+	sort.Strings(gone)
+	for _, name := range gone {
+		ops = append(ops, op{"DELETE FROM mysql_users WHERE username = ?", []any{name}})
+	}
+	if len(ops) == 0 {
+		return 0, nil
+	}
+
+	t, err := a.begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer t.rollback()
+	for _, o := range ops {
+		if err := t.exec(ctx, o.q, o.args...); err != nil {
+			return 0, err
+		}
+	}
+	if err := t.commit(ctx); err != nil {
+		return 0, err
+	}
+	if err := a.load(ctx, "USERS"); err != nil {
+		return 0, err
+	}
+	return len(ops), nil
+}
+
+// ApplyVariables sets user-supplied ProxySQL variables. Operator-owned
+// variables are refused as defence in depth; the webhook rejects them first.
+func (a *Applier) ApplyVariables(ctx context.Context, params map[string]string) error {
+	keys := make([]string, 0, len(params))
+	for k := range params {
+		if v1alpha1.IsPoolerOwnedParameter(k) {
+			return fmt.Errorf("variable %q is managed by the operator", k)
+		}
+		if !variableName.MatchString(k) {
+			return fmt.Errorf("invalid variable name %q", k)
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if err := a.exec(ctx, "SET "+k+" = ?", params[k]); err != nil {
+			return err
+		}
+	}
+	return a.load(ctx, "VARIABLES")
+}
+
+// SetMonitor configures ProxySQL's monitor module. It is internal to the
+// operator and so is not subject to the owned-variable refusal. The password
+// is never logged or placed in an error message.
+func (a *Applier) SetMonitor(ctx context.Context, enabled bool, username, password string) error {
+	steps := []struct{ name, val string }{
+		{"mysql-monitor_enabled", strconv.FormatBool(enabled)},
+		{"mysql-monitor_username", username},
+		{"mysql-monitor_password", password},
+	}
+	for _, s := range steps {
+		if _, err := a.DB.ExecContext(ctx, "SET "+s.name+" = ?", s.val); err != nil {
+			return fmt.Errorf("setting %s: %w", s.name, redact(err, password))
+		}
+	}
+	return a.load(ctx, "VARIABLES")
+}
+
+func redact(err error, secret string) error {
+	if secret == "" {
+		return err
+	}
+	return fmt.Errorf("%s", strings.ReplaceAll(err.Error(), secret, "***"))
+}
+
+// SetPaused pauses or resumes ProxySQL's traffic processing.
+func (a *Applier) SetPaused(ctx context.Context, paused bool) error {
+	if paused {
+		return a.exec(ctx, "PROXYSQL PAUSE")
+	}
+	return a.exec(ctx, "PROXYSQL RESUME")
+}

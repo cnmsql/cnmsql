@@ -1,0 +1,221 @@
+/*
+Copyright 2026 The CNMSQL - CloudNative for MySQL Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package admin
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/DATA-DOG/go-sqlmock"
+
+	"github.com/cnmsql/cnmsql/api/v1alpha1"
+	"github.com/cnmsql/cnmsql/pkg/management/mysql/user"
+)
+
+func newApplier(t *testing.T) (*Applier, sqlmock.Sqlmock) {
+	t.Helper()
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return &Applier{DB: db}, mock
+}
+
+func done(t *testing.T, m sqlmock.Sqlmock) {
+	t.Helper()
+	if err := m.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestApplyServersWritesAllHostgroups(t *testing.T) {
+	a, m := newApplier(t)
+	m.ExpectExec("BEGIN").WillReturnResult(sqlmock.NewResult(0, 0))
+	m.ExpectExec("DELETE FROM mysql_servers").WillReturnResult(sqlmock.NewResult(0, 0))
+	ins := "INSERT INTO mysql_servers (hostgroup_id, hostname, port, status, weight, use_ssl) VALUES (?, ?, ?, ?, ?, 1)"
+	m.ExpectExec(ins).WithArgs(10, "c-1", 3306, "ONLINE", 1).WillReturnResult(sqlmock.NewResult(1, 1))
+	m.ExpectExec(ins).WithArgs(20, "c-2", 3306, "ONLINE", 5).WillReturnResult(sqlmock.NewResult(1, 1))
+	m.ExpectExec(ins).WithArgs(30, "c-3", 3307, "OFFLINE_SOFT", 2).WillReturnResult(sqlmock.NewResult(1, 1))
+	m.ExpectExec("COMMIT").WillReturnResult(sqlmock.NewResult(0, 0))
+	m.ExpectExec("LOAD MYSQL SERVERS TO RUNTIME").WillReturnResult(sqlmock.NewResult(0, 0))
+	err := a.ApplyServers(context.Background(), []v1alpha1.PoolerServer{
+		{Hostgroup: v1alpha1.PoolerHostgroupWriter, Host: "c-1", Port: 3306, State: "ONLINE", Weight: 1},
+		{Hostgroup: v1alpha1.PoolerHostgroupSplitReader, Host: "c-2", Port: 3306, State: "ONLINE", Weight: 5},
+		{Hostgroup: v1alpha1.PoolerHostgroupReplica, Host: "c-3", Port: 3307, State: "OFFLINE_SOFT", Weight: 2},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done(t, m)
+}
+
+func TestApplyServersRejectsUnknownHostgroup(t *testing.T) {
+	a, _ := newApplier(t)
+	if err := a.ApplyServers(context.Background(), []v1alpha1.PoolerServer{{Hostgroup: "x"}}); err == nil {
+		t.Fatal("expected error")
+	}
+}
+
+func TestApplyRulesSplitAndReadOnly(t *testing.T) {
+	a, m := newApplier(t)
+	m.ExpectExec("BEGIN").WillReturnResult(sqlmock.NewResult(0, 0))
+	m.ExpectExec(delRules).WillReturnResult(sqlmock.NewResult(0, 0))
+	ins := insRule
+	m.ExpectExec(ins).WithArgs(100, 6033, "^SELECT .* FOR (UPDATE|SHARE)", 10).WillReturnResult(sqlmock.NewResult(1, 1))
+	m.ExpectExec(ins).WithArgs(101, 6033, "^SELECT", 20).WillReturnResult(sqlmock.NewResult(1, 1))
+	m.ExpectExec(insRO).
+		WillReturnResult(sqlmock.NewResult(1, 1))
+	m.ExpectExec("COMMIT").WillReturnResult(sqlmock.NewResult(0, 0))
+	m.ExpectExec("LOAD MYSQL QUERY RULES TO RUNTIME").WillReturnResult(sqlmock.NewResult(0, 0))
+	if err := a.ApplyRules(context.Background(), true, true); err != nil {
+		t.Fatal(err)
+	}
+	done(t, m)
+
+	a, m = newApplier(t)
+	m.ExpectExec("BEGIN").WillReturnResult(sqlmock.NewResult(0, 0))
+	m.ExpectExec(delRules).WillReturnResult(sqlmock.NewResult(0, 0))
+	m.ExpectExec("COMMIT").WillReturnResult(sqlmock.NewResult(0, 0))
+	m.ExpectExec("LOAD MYSQL QUERY RULES TO RUNTIME").WillReturnResult(sqlmock.NewResult(0, 0))
+	if err := a.ApplyRules(context.Background(), false, false); err != nil {
+		t.Fatal(err)
+	}
+	done(t, m)
+}
+
+const (
+	delRules = "DELETE FROM mysql_query_rules WHERE rule_id BETWEEN 100 AND 199"
+	insRule  = "INSERT INTO mysql_query_rules " +
+		"(rule_id, active, proxy_port, match_digest, destination_hostgroup, apply) VALUES (?, 1, ?, ?, ?, 1)"
+	insRO = "INSERT INTO mysql_query_rules " +
+		"(rule_id, active, proxy_port, destination_hostgroup, apply) VALUES (110, 1, 6034, 30, 1)"
+	insUser = "INSERT INTO mysql_users (username, password, default_hostgroup, " +
+		"transaction_persistent, use_ssl, active) VALUES (?, UNHEX(?), 10, 1, ?, 1)"
+	updUser = "UPDATE mysql_users SET password = UNHEX(?), use_ssl = ?, default_hostgroup = 10, " +
+		"transaction_persistent = 1 WHERE username = ?"
+)
+
+const selUsers = "SELECT username, HEX(password), use_ssl FROM mysql_users"
+
+func TestApplyUsersUnchangedHashIsNoop(t *testing.T) {
+	a, m := newApplier(t)
+	m.ExpectQuery(selUsers).WillReturnRows(sqlmock.NewRows([]string{"username", "HEX(password)", "use_ssl"}).
+		AddRow("app", "abcdef", 1))
+	// no further expectations: any write or LOAD fails the test
+	same := []user.PoolerUser{{Name: "app", AuthenticationStringHex: "ABCDEF", RequireSSL: true}}
+	n, err := a.ApplyUsers(context.Background(), same)
+	if err != nil || n != 0 {
+		t.Fatalf("n=%d err=%v", n, err)
+	}
+	done(t, m)
+}
+
+func TestApplyUsersDiff(t *testing.T) {
+	a, m := newApplier(t)
+	m.ExpectQuery(selUsers).WillReturnRows(sqlmock.NewRows([]string{"username", "HEX(password)", "use_ssl"}).
+		AddRow("keep", "AA", 0).AddRow("chg", "BB", 0).AddRow("gone", "CC", 0))
+	m.ExpectExec("BEGIN").WillReturnResult(sqlmock.NewResult(0, 0))
+	m.ExpectExec(updUser).
+		WithArgs("EE", 0, "chg").WillReturnResult(sqlmock.NewResult(0, 1))
+	m.ExpectExec(insUser).
+		WithArgs("new", "DD", 1).WillReturnResult(sqlmock.NewResult(1, 1))
+	m.ExpectExec("DELETE FROM mysql_users WHERE username = ?").WithArgs("gone").WillReturnResult(sqlmock.NewResult(0, 1))
+	m.ExpectExec("COMMIT").WillReturnResult(sqlmock.NewResult(0, 0))
+	m.ExpectExec("LOAD MYSQL USERS TO RUNTIME").WillReturnResult(sqlmock.NewResult(0, 0))
+	n, err := a.ApplyUsers(context.Background(), []user.PoolerUser{
+		{Name: "keep", AuthenticationStringHex: "AA"},
+		{Name: "chg", AuthenticationStringHex: "EE"},
+		{Name: "new", AuthenticationStringHex: "DD", RequireSSL: true},
+	})
+	if err != nil || n != 3 {
+		t.Fatalf("n=%d err=%v", n, err)
+	}
+	done(t, m)
+}
+
+func TestApplyVariablesRejectsOwned(t *testing.T) {
+	a, m := newApplier(t)
+	err := a.ApplyVariables(context.Background(), map[string]string{"mysql-have_ssl": "false"})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	done(t, m)
+}
+
+func TestApplyVariables(t *testing.T) {
+	a, m := newApplier(t)
+	m.ExpectExec("SET mysql-max_connections = ?").WithArgs("500").WillReturnResult(sqlmock.NewResult(0, 1))
+	m.ExpectExec("LOAD MYSQL VARIABLES TO RUNTIME").WillReturnResult(sqlmock.NewResult(0, 0))
+	if err := a.ApplyVariables(context.Background(), map[string]string{"mysql-max_connections": "500"}); err != nil {
+		t.Fatal(err)
+	}
+	done(t, m)
+}
+
+func TestApplyVariablesRejectsBadName(t *testing.T) {
+	a, _ := newApplier(t)
+	if err := a.ApplyVariables(context.Background(), map[string]string{"x; DROP": "1"}); err == nil {
+		t.Fatal("expected error")
+	}
+}
+
+func TestSetMonitor(t *testing.T) {
+	a, m := newApplier(t)
+	m.ExpectExec("SET mysql-monitor_enabled = ?").WithArgs("true").WillReturnResult(sqlmock.NewResult(0, 1))
+	m.ExpectExec("SET mysql-monitor_username = ?").WithArgs("mon").WillReturnResult(sqlmock.NewResult(0, 1))
+	m.ExpectExec("SET mysql-monitor_password = ?").WithArgs("pw").WillReturnResult(sqlmock.NewResult(0, 1))
+	m.ExpectExec("LOAD MYSQL VARIABLES TO RUNTIME").WillReturnResult(sqlmock.NewResult(0, 0))
+	if err := a.SetMonitor(context.Background(), true, "mon", "pw"); err != nil {
+		t.Fatal(err)
+	}
+	done(t, m)
+}
+
+func TestSetMonitorErrorOmitsPassword(t *testing.T) {
+	a, m := newApplier(t)
+	m.ExpectExec("SET mysql-monitor_enabled = ?").WithArgs("false").WillReturnResult(sqlmock.NewResult(0, 1))
+	m.ExpectExec("SET mysql-monitor_username = ?").WithArgs("mon").WillReturnResult(sqlmock.NewResult(0, 1))
+	m.ExpectExec("SET mysql-monitor_password = ?").WithArgs("secretpw").WillReturnError(context.DeadlineExceeded)
+	err := a.SetMonitor(context.Background(), false, "mon", "secretpw")
+	if err == nil || strings.Contains(err.Error(), "secretpw") {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestSetPaused(t *testing.T) {
+	a, m := newApplier(t)
+	m.ExpectExec("PROXYSQL PAUSE").WillReturnResult(sqlmock.NewResult(0, 0))
+	m.ExpectExec("PROXYSQL RESUME").WillReturnResult(sqlmock.NewResult(0, 0))
+	if err := a.SetPaused(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.SetPaused(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	done(t, m)
+}
+
+func TestVersionParse(t *testing.T) {
+	a, m := newApplier(t)
+	m.ExpectQuery("SELECT @@version").WillReturnRows(sqlmock.NewRows([]string{"v"}).AddRow("3.0.13-613-ge49994f"))
+	ma, mi, p, err := a.Version(context.Background())
+	if err != nil || ma != 3 || mi != 0 || p != 13 {
+		t.Fatalf("%d.%d.%d %v", ma, mi, p, err)
+	}
+}

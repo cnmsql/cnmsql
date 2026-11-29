@@ -32,6 +32,10 @@ var poolerOwnedParameters = map[string]bool{
 	"mysql-monitor_password":              true,
 }
 
+// IsPoolerOwnedParameter reports whether a ProxySQL variable is set by the
+// operator and so may not be overridden through spec.parameters.
+func IsPoolerOwnedParameter(key string) bool { return poolerOwnedParameters[key] }
+
 // SetDefaults fills the defaults the CRD schema would apply, so objects built
 // in code behave the same as ones read from the API server.
 func (p *Pooler) SetDefaults() {
