@@ -55,7 +55,7 @@ No operator exists to manage MySQL in a good way — some exist but they all hav
 - Monitoring (Prometheus metrics, PodMonitor, mysqld_exporter scrapers)
 - User-defined service exposition (additional services, templates)
 - User-managed TLS certificates
-- ProxySQL support (M14, pending)
+- ProxySQL pooler (`Pooler` CRD, design/045)
 - `kubectl cnmsql` CLI plugin
 - Operation gated with mTLS where necessary, TLS otherwise
 

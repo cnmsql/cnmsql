@@ -231,7 +231,7 @@ All owned by the Pooler, named after it:
 | Deployment | `<pooler>` | ProxySQL pods (section 3) |
 | Service | `<pooler>` | Port 3306 (`rw`, main listener) and 3307 (`ro`, read-only listener, omitted when `readOnlyPort: false`) → ProxySQL. Admin port never exposed |
 | ServiceAccount, Role, RoleBinding | `<pooler>` | get/watch on this Pooler only |
-| Certificate (cert-manager) | `<pooler>-client` | CN `cnmsql-pooler`, client auth, the Cluster's CA Issuer. Calls the instance manager user route and authenticates ProxySQL→mysqld TLS. Skipped when `spec.certificates.clientTLSSecret` is set; the webhook requires that field when the Cluster supplies its own CA (no operator Issuer exists, see `ensureCertificates`) |
+| Certificate (cert-manager) | `<pooler>-client` | CN `cnmsql-pooler`, client auth, the Cluster's CA Issuer. Calls the instance manager user route and authenticates ProxySQL→mysqld TLS. Skipped when `spec.certificates.clientTLSSecret` is set; the webhook requires both `clientTLSSecret` (CN `cnmsql-pooler`, chaining to the Cluster's client CA) and `serverTLSSecret` when the Cluster supplies its own CA (no operator Issuer exists, see `ensureCertificates`) |
 | Certificate (cert-manager) | `<pooler>-server` | Client-facing TLS, DNS names of the pooler Service. Skipped when `spec.certificates` provides a Secret |
 | Secret | `<pooler>-admin` | Random ProxySQL admin password, only mounted into the pod |
 | PodDisruptionBudget | `<pooler>` | `maxUnavailable: 1` when `instances > 1` |
@@ -248,7 +248,7 @@ All owned by the Pooler, named after it:
      caching_sha2_password`, frontend and backend TLS from the mounted
      Secrets), and starts `proxysql
      --foreground` as a child;
-  2. checks `SELECT @@version` on the admin interface and refuses to go
+  2. reads the admin variable `admin-version` and refuses to go
      ready below the supported minimum (section 7), with a condition saying
      why;
   3. watches its Pooler and applies `status.servers` (section 4) and
@@ -312,8 +312,12 @@ that window looks to clients like a stall.
 
 ProxySQL's monitor needs an account with a clear-text password. The operator
 creates a reserved, privilege-less account `cnmsql_pooler_monitor` (enough
-for connect and ping), added to `user.IsReservedUser`, with its password in
-a `<cluster>-pooler-monitor` Secret mounted into the pooler pods.
+for connect and ping) with its password in a `<cluster>-pooler-monitor`
+Secret mounted into the pooler pods. Like `cnmsql_dump`, it is not in the
+instance manager's reserved-user list, but every `cnmsql_` account is excluded
+from `/pooler/users` and rejected for tenants. The Secret has an `enabled`
+key; on replica clusters it is `"false"` and ProxySQL's monitor stays off
+until promotion.
 `mysql_replication_hostgroups` is never configured, so the monitor cannot
 move servers between hostgroups.
 
@@ -355,8 +359,8 @@ the API does not change when it lands.
 **Route.** The instance manager gets `GET /pooler/users`. It returns the
 accounts in `mysql.user` that:
 
-- are not reserved (`user.IsReservedUser`, which already covers the
-  operator's accounts and `mysql.*`);
+- are not reserved: `user.IsReservedUser`, `mysql.*` and every `cnmsql_`
+  account (which also covers `cnmsql_pooler_monitor`);
 - have host `'%'`;
 - use a plugin ProxySQL can proxy (`caching_sha2_password`;
   `mysql_native_password` where the server still has it);
@@ -440,9 +444,9 @@ to trigger an early sync. Accounts created in SQL wait for the next tick.
   separate PR that must land before the 0.11 release, at which point the
   default switches to it.
 - The operator pins a default (`defaultPoolerImage`, next to
-  `defaultInstanceImage`), overridable by an operator environment variable
+  `defaultInstanceImage`), overridable by the operator flag `--pooler-image`
   and by `spec.imageName`. Renovate bumps both.
-- Minimum ProxySQL **3.0** (3.0.13 verified). 2.6.2 introduced
+- Minimum ProxySQL **3.0** (version read from `admin-version`) (3.0.13 verified). 2.6.2 introduced
   `caching_sha2_password`, but 2.7.4 rejects MySQL 9's default `$A$00A$`
   hashes (spike). The only workaround is lowering
   `caching_sha2_password_digest_rounds` to 5000 on the server, which this
@@ -467,18 +471,31 @@ creates a PodMonitor, as for Clusters.
 
 ### 9. Conditions
 
-- `Ready`: all pods ready and the last routing and user sync succeeded.
+- `Ready`: all pods ready, `RoutingApplied` and `UsersSynced`.
 - `RoutingApplied`: `status.servers` is what every pod runs (pods report the
   generation they applied through a label or annotation the operator reads).
 - `UsersSynced`: last sync time and count; false with the error when the
   primary cannot be reached. Users already in ProxySQL keep working.
 - `UnsupportedVersion`: the image's ProxySQL is below the minimum.
 
+### Runtime behaviour
+
+- ProxySQL runs with `--exit-on-error`: a ProxySQL crash restarts the
+  container.
+- Certificates renewed by cert-manager are picked up without a restart
+  (`PROXYSQL RELOAD TLS`).
+- `spec.paused: true` runs `PROXYSQL PAUSE`; pods stop accepting connections
+  and may go unready while paused.
+- A parameter removed from `spec.proxysql.parameters` keeps its runtime value
+  until the pods restart.
+- `spec.template` supports metadata (labels and annotations; cnmsql-reserved
+  label keys are dropped), resources, affinity, nodeSelector and tolerations.
+
 ### 10. kubectl plugin
 
 `kubectl cnmsql pooler status <pooler>` prints the routing table, pod
-readiness and skipped users. `kubectl cnmsql report` includes Pooler objects
-and ProxySQL logs.
+readiness and skipped users. `kubectl cnmsql report cluster` includes the
+Cluster's Poolers.
 
 ## Spike results
 
