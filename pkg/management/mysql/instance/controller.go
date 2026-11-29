@@ -1085,15 +1085,35 @@ func (c *Controller) EnsureMetricsAccount(
 	return resp, nil
 }
 
-// CreateDatabase creates a MySQL schema.
+// CreateDatabase creates a MySQL schema. The operator sends it on every
+// Database reconcile, so an existing schema is a quiet no-op: CREATE DATABASE
+// IF NOT EXISTS would not change it anyway.
 func (c *Controller) CreateDatabase(ctx context.Context, req user.CreateDatabaseRequest) error {
+	exists, err := c.users.DatabaseExists(ctx, req.Name)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return nil
+	}
 	logf.FromContext(ctx).WithName("instance-controller").Info("Creating database",
 		"instance", c.name, "database", req.Name)
 	return c.users.CreateDatabase(ctx, req)
 }
 
-// DropDatabase drops a MySQL schema.
+// DropDatabase drops a MySQL schema. The operator sends it on every reconcile
+// of a Database with ensure: absent, so a missing schema is a quiet no-op.
 func (c *Controller) DropDatabase(ctx context.Context, req user.DropDatabaseRequest) error {
+	if user.IsReservedDatabase(req.Name) {
+		return c.users.DropDatabase(ctx, req) // refuses with a clear error
+	}
+	exists, err := c.users.DatabaseExists(ctx, req.Name)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return nil
+	}
 	logf.FromContext(ctx).WithName("instance-controller").Info("Dropping database",
 		"instance", c.name, "database", req.Name)
 	return c.users.DropDatabase(ctx, req)

@@ -217,3 +217,38 @@ func TestManagerDropDatabase(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+func TestManagerDatabaseExists(t *testing.T) {
+	query := regexp.QuoteMeta("SELECT 1 FROM information_schema.schemata WHERE schema_name = ?")
+	for _, tc := range []struct {
+		name string
+		rows *sqlmock.Rows
+		want bool
+	}{
+		{name: "present", rows: sqlmock.NewRows([]string{"1"}).AddRow(1), want: true},
+		{name: "absent", rows: sqlmock.NewRows([]string{"1"}), want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, mock := newManager(t)
+			mock.ExpectQuery(query).WithArgs("app").WillReturnRows(tc.rows)
+			got, err := m.DatabaseExists(context.Background(), "app")
+			if err != nil {
+				t.Fatalf("DatabaseExists: %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("DatabaseExists = %v, want %v", got, tc.want)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
+func TestManagerDatabaseExistsError(t *testing.T) {
+	m, mock := newManager(t)
+	mock.ExpectQuery("SELECT 1 FROM information_schema.schemata").WillReturnError(errors.New("boom"))
+	if _, err := m.DatabaseExists(context.Background(), "app"); err == nil {
+		t.Fatal("DatabaseExists = nil error, want error")
+	}
+}

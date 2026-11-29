@@ -422,6 +422,12 @@ func DropDatabaseStatement(name string) string {
 	return "DROP DATABASE IF EXISTS " + quoteIdent(name)
 }
 
+// DatabaseExistsQuery returns a single row when the schema named by its one
+// placeholder exists.
+func DatabaseExistsQuery() string {
+	return "SELECT 1 FROM information_schema.schemata WHERE schema_name = ?"
+}
+
 // ListDatabasesQuery returns user schemas, excluding the MySQL system schemas.
 func ListDatabasesQuery() string {
 	return "SELECT schema_name FROM information_schema.schemata " +
