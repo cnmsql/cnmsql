@@ -10213,12 +10213,14 @@ spec:
                     description: |-
                       ClientTLSSecret is the certificate the pooler presents to the instance
                       manager and mysqld. It must chain to the Cluster's client CA and carry
-                      CN cnmsql-pooler. Required when the Cluster brings its own CA and the
-                      operator has no Issuer to sign one (webhook-enforced).
+                      CN cnmsql-pooler. Required when the operator issues no certificates
+                      for the Cluster and so has no Issuer to sign one (webhook-enforced).
                     type: string
                   serverTLSSecret:
-                    description: ServerTLSSecret is the client-facing certificate
-                      (tls.crt/tls.key).
+                    description: |-
+                      ServerTLSSecret is the client-facing certificate (tls.crt/tls.key).
+                      Required when the operator issues no certificates for the Cluster and
+                      so has no Issuer to sign one (webhook-enforced).
                     type: string
                 type: object
               cluster:

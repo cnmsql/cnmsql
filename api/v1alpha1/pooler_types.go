@@ -152,12 +152,14 @@ type PoolerMonitoringConfiguration struct {
 // PoolerCertificates names the TLS Secrets of a pooler.
 type PoolerCertificates struct {
 	// ServerTLSSecret is the client-facing certificate (tls.crt/tls.key).
+	// Required when the operator issues no certificates for the Cluster and
+	// so has no Issuer to sign one (webhook-enforced).
 	// +optional
 	ServerTLSSecret string `json:"serverTLSSecret,omitempty"`
 	// ClientTLSSecret is the certificate the pooler presents to the instance
 	// manager and mysqld. It must chain to the Cluster's client CA and carry
-	// CN cnmsql-pooler. Required when the Cluster brings its own CA and the
-	// operator has no Issuer to sign one (webhook-enforced).
+	// CN cnmsql-pooler. Required when the operator issues no certificates
+	// for the Cluster and so has no Issuer to sign one (webhook-enforced).
 	// +optional
 	ClientTLSSecret string `json:"clientTLSSecret,omitempty"`
 }

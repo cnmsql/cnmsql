@@ -67,30 +67,57 @@ func TestPoolerWebhookRejectsInvalidSpec(t *testing.T) {
 	}
 }
 
-func TestPoolerWebhookRequiresClientTLSSecretForUserCA(t *testing.T) {
-	cluster := &mysqlv1alpha1.Cluster{
-		ObjectMeta: metav1.ObjectMeta{Name: "shared", Namespace: "default"},
-		Spec: mysqlv1alpha1.ClusterSpec{Certificates: &mysqlv1alpha1.CertificatesConfiguration{
-			ServerCASecret:       "ca",
-			ServerTLSSecret:      "server",
-			ReplicationTLSSecret: "repl",
-		}},
-	}
-	v := newPoolerValidator(cluster)
-
-	resp := v.Handle(t.Context(), poolerReq(t, "", poolerFor("shared"), nil))
-	if resp.Allowed {
-		t.Fatal("expected denial without clientTLSSecret")
-	}
-	if !strings.Contains(resp.Result.Message, "spec.certificates.clientTLSSecret") {
-		t.Fatalf("message does not name the field: %s", resp.Result.Message)
-	}
-
-	p := poolerFor("shared")
-	p.Spec.Certificates = &mysqlv1alpha1.PoolerCertificates{ClientTLSSecret: "pooler-client"}
-	resp = v.Handle(t.Context(), poolerReq(t, "", p, nil))
-	if !resp.Allowed {
-		t.Fatalf("expected allowed, got %s", resp.Result.Message)
+// When the operator issues no certificates for the Cluster there is no CA
+// Issuer to sign the pooler's, so both TLS Secrets must be supplied, whether
+// or not the Cluster names its CA Secret.
+func TestPoolerWebhookRequiresTLSSecretsWhenOperatorIssuesNone(t *testing.T) {
+	const clientField, serverField = "spec.certificates.clientTLSSecret", "spec.certificates.serverTLSSecret"
+	for _, caSecret := range []string{"", "ca"} {
+		cluster := &mysqlv1alpha1.Cluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "shared", Namespace: "default"},
+			Spec: mysqlv1alpha1.ClusterSpec{Certificates: &mysqlv1alpha1.CertificatesConfiguration{
+				ServerCASecret:       caSecret,
+				ServerTLSSecret:      "server",
+				ReplicationTLSSecret: "repl",
+			}},
+		}
+		v := newPoolerValidator(cluster)
+		cases := []struct {
+			name          string
+			certs         *mysqlv1alpha1.PoolerCertificates
+			want, wantNot []string
+		}{
+			{"both missing", nil, []string{clientField, serverField}, nil},
+			{"only server missing", &mysqlv1alpha1.PoolerCertificates{ClientTLSSecret: "c"}, []string{serverField}, []string{clientField}},
+			{"only client missing", &mysqlv1alpha1.PoolerCertificates{ServerTLSSecret: "s"}, []string{clientField}, []string{serverField}},
+			{"both set", &mysqlv1alpha1.PoolerCertificates{ClientTLSSecret: "c", ServerTLSSecret: "s"}, nil, nil},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name+"/ca="+caSecret, func(t *testing.T) {
+				p := poolerFor("shared")
+				p.Spec.Certificates = tc.certs
+				resp := v.Handle(t.Context(), poolerReq(t, "", p, nil))
+				if len(tc.want) == 0 {
+					if !resp.Allowed {
+						t.Fatalf("expected allowed, got %s", resp.Result.Message)
+					}
+					return
+				}
+				if resp.Allowed {
+					t.Fatal("expected denial")
+				}
+				for _, f := range tc.want {
+					if !strings.Contains(resp.Result.Message, f) {
+						t.Errorf("message does not name %s: %s", f, resp.Result.Message)
+					}
+				}
+				for _, f := range tc.wantNot {
+					if strings.Contains(resp.Result.Message, f) {
+						t.Errorf("message names %s unexpectedly: %s", f, resp.Result.Message)
+					}
+				}
+			})
+		}
 	}
 }
 

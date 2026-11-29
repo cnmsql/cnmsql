@@ -238,7 +238,14 @@ func TestPoolerDeploymentCAOverrideAndTemplate(t *testing.T) {
 	cluster.Spec.Certificates = &mysqlv1alpha1.CertificatesConfiguration{ServerCASecret: "my-ca"}
 	pooler := basePooler()
 	pooler.Spec.Template = &mysqlv1alpha1.PoolerPodTemplateSpec{
-		ObjectMeta:   mysqlv1alpha1.Metadata{Labels: map[string]string{"team": "db", poolerLabel: "hijack"}},
+		ObjectMeta: mysqlv1alpha1.Metadata{Labels: map[string]string{
+			"team":                   "db",
+			poolerLabel:              "hijack",
+			clusterLabel:             "x",
+			podMonitorClusterLabel:   "x",
+			"cnmsql.cnmsql.co/other": "x",
+			appLabelKey:              "evil",
+		}},
 		Resources:    corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}},
 		NodeSelector: map[string]string{"pool": "proxies"},
 		Tolerations:  []corev1.Toleration{{Key: "dedicated", Operator: corev1.TolerationOpExists}},
@@ -263,8 +270,14 @@ func TestPoolerDeploymentCAOverrideAndTemplate(t *testing.T) {
 	if spec.NodeSelector["pool"] != "proxies" || len(spec.Tolerations) != 1 || spec.Affinity == nil {
 		t.Errorf("scheduling not applied: %+v %+v %+v", spec.NodeSelector, spec.Tolerations, spec.Affinity)
 	}
-	if deploy.Spec.Template.Labels["team"] != "db" || deploy.Spec.Template.Labels[poolerLabel] != pooler.Name {
-		t.Errorf("template labels = %v", deploy.Spec.Template.Labels)
+	labels := deploy.Spec.Template.Labels
+	if labels["team"] != "db" || labels[poolerLabel] != pooler.Name || labels[appLabelKey] != appLabelValue {
+		t.Errorf("template labels = %v", labels)
+	}
+	for _, reserved := range []string{clusterLabel, podMonitorClusterLabel, "cnmsql.cnmsql.co/other"} {
+		if _, ok := labels[reserved]; ok {
+			t.Errorf("reserved template label %s reached the pod template: %v", reserved, labels)
+		}
 	}
 }
 

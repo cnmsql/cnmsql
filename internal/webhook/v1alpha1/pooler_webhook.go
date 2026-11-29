@@ -102,16 +102,24 @@ func (v *PoolerValidator) Handle(ctx context.Context, req admission.Request) adm
 
 // validatePoolerAgainstCluster checks what depends on the Cluster's TLS setup.
 func validatePoolerAgainstCluster(pooler *mysqlv1alpha1.Pooler, cluster *mysqlv1alpha1.Cluster) field.ErrorList {
-	certs := cluster.Spec.Certificates
-	userCA := certs != nil && certs.ServerCASecret != "" && !cluster.OperatorIssuesCertificates()
-	if !userCA {
+	// The operator only runs a CA Issuer for a Cluster it issues certificates
+	// for; without one it cannot sign either of the pooler's certificates.
+	if cluster.OperatorIssuesCertificates() {
 		return nil
 	}
-	if pooler.Spec.Certificates != nil && pooler.Spec.Certificates.ClientTLSSecret != "" {
-		return nil
+	var errs field.ErrorList
+	certs := pooler.Spec.Certificates
+	if certs == nil || certs.ClientTLSSecret == "" {
+		errs = append(errs, field.Required(
+			field.NewPath("spec", "certificates", "clientTLSSecret"),
+			"required because the operator issues no certificates for the Cluster and cannot sign the pooler client certificate",
+		))
 	}
-	return field.ErrorList{field.Required(
-		field.NewPath("spec", "certificates", "clientTLSSecret"),
-		"required because the Cluster brings its own CA and the operator cannot sign the pooler client certificate",
-	)}
+	if certs == nil || certs.ServerTLSSecret == "" {
+		errs = append(errs, field.Required(
+			field.NewPath("spec", "certificates", "serverTLSSecret"),
+			"required because the operator issues no certificates for the Cluster and cannot sign the pooler server certificate",
+		))
+	}
+	return errs
 }

@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"maps"
+	"strings"
 
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	appsv1 "k8s.io/api/apps/v1"
@@ -29,6 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
@@ -162,7 +164,11 @@ func (r *PoolerReconciler) buildDeployment(pooler *mysqlv1alpha1.Pooler, cluster
 	podLabels := map[string]string{}
 	podAnnotations := map[string]string{}
 	if t := pooler.Spec.Template; t != nil {
-		maps.Copy(podLabels, t.ObjectMeta.Labels)
+		for k, v := range t.ObjectMeta.Labels {
+			if !reservedLabelKey(k) {
+				podLabels[k] = v
+			}
+		}
 		maps.Copy(podAnnotations, t.ObjectMeta.Annotations)
 	}
 	// The operator's labels win: the selector depends on them.
@@ -283,7 +289,7 @@ func (r *PoolerReconciler) buildDeployment(pooler *mysqlv1alpha1.Pooler, cluster
 	replicas := poolerInstances(pooler)
 	maxUnavailable := intstr.FromInt32(0)
 	maxSurge := intstr.FromInt32(1)
-	return &appsv1.Deployment{
+	deploy := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{Name: pooler.Name, Namespace: pooler.Namespace, Labels: labels},
 		Spec: appsv1.DeploymentSpec{
 			Replicas: &replicas,
@@ -301,24 +307,149 @@ func (r *PoolerReconciler) buildDeployment(pooler *mysqlv1alpha1.Pooler, cluster
 			},
 		},
 	}
+	setDeploymentAPIDefaults(deploy)
+	return deploy
+}
+
+// reservedLabelKey reports whether a label key belongs to the operator: the
+// cnmsql.co domain and its subdomains (mysql.cnmsql.co, ...), and the
+// application name. User template labels must not set them, or pooler pods
+// could join a Cluster's selectors.
+func reservedLabelKey(key string) bool {
+	if key == appLabelKey {
+		return true
+	}
+	domain, _, found := strings.Cut(key, "/")
+	if !found {
+		return false
+	}
+	return domain == "cnmsql.co" || strings.HasSuffix(domain, ".cnmsql.co")
+}
+
+// setDeploymentAPIDefaults fills in the fields the API server defaults, so the
+// built Deployment equals the stored one when nothing changed and reconcile
+// sends no Update.
+func setDeploymentAPIDefaults(deploy *appsv1.Deployment) {
+	spec := &deploy.Spec
+	if spec.RevisionHistoryLimit == nil {
+		spec.RevisionHistoryLimit = new(int32(10))
+	}
+	if spec.ProgressDeadlineSeconds == nil {
+		spec.ProgressDeadlineSeconds = new(int32(600))
+	}
+	pod := &spec.Template.Spec
+	if pod.RestartPolicy == "" {
+		pod.RestartPolicy = corev1.RestartPolicyAlways
+	}
+	if pod.DNSPolicy == "" {
+		pod.DNSPolicy = corev1.DNSClusterFirst
+	}
+	if pod.SchedulerName == "" {
+		pod.SchedulerName = corev1.DefaultSchedulerName
+	}
+	if pod.SecurityContext == nil {
+		pod.SecurityContext = &corev1.PodSecurityContext{}
+	}
+	if pod.EnableServiceLinks == nil {
+		pod.EnableServiceLinks = ptr.To(corev1.DefaultEnableServiceLinks)
+	}
+	if pod.DeprecatedServiceAccount == "" {
+		pod.DeprecatedServiceAccount = pod.ServiceAccountName
+	}
+	for i := range pod.Volumes {
+		if s := pod.Volumes[i].Secret; s != nil && s.DefaultMode == nil {
+			s.DefaultMode = ptr.To(corev1.SecretVolumeSourceDefaultMode)
+		}
+	}
+	for i := range pod.InitContainers {
+		setContainerAPIDefaults(&pod.InitContainers[i])
+	}
+	for i := range pod.Containers {
+		setContainerAPIDefaults(&pod.Containers[i])
+	}
+}
+
+func setContainerAPIDefaults(c *corev1.Container) {
+	if c.TerminationMessagePath == "" {
+		c.TerminationMessagePath = corev1.TerminationMessagePathDefault
+	}
+	if c.TerminationMessagePolicy == "" {
+		c.TerminationMessagePolicy = corev1.TerminationMessageReadFile
+	}
+	if c.ImagePullPolicy == "" {
+		c.ImagePullPolicy = defaultPullPolicy(c.Image)
+	}
+	for i := range c.Ports {
+		if c.Ports[i].Protocol == "" {
+			c.Ports[i].Protocol = corev1.ProtocolTCP
+		}
+	}
+	for i := range c.Env {
+		if f := c.Env[i].ValueFrom; f != nil && f.FieldRef != nil && f.FieldRef.APIVersion == "" {
+			f.FieldRef.APIVersion = "v1"
+		}
+	}
+	for _, probe := range []*corev1.Probe{c.ReadinessProbe, c.LivenessProbe, c.StartupProbe} {
+		if probe == nil {
+			continue
+		}
+		if probe.TimeoutSeconds == 0 {
+			probe.TimeoutSeconds = 1
+		}
+		if probe.PeriodSeconds == 0 {
+			probe.PeriodSeconds = 10
+		}
+		if probe.SuccessThreshold == 0 {
+			probe.SuccessThreshold = 1
+		}
+		if probe.FailureThreshold == 0 {
+			probe.FailureThreshold = 3
+		}
+		if probe.HTTPGet != nil && probe.HTTPGet.Scheme == "" {
+			probe.HTTPGet.Scheme = corev1.URISchemeHTTP
+		}
+	}
+}
+
+// defaultPullPolicy mirrors the API server: Always for an untagged or :latest
+// image, IfNotPresent otherwise (a digest counts as pinned).
+func defaultPullPolicy(image string) corev1.PullPolicy {
+	if strings.Contains(image, "@") {
+		return corev1.PullIfNotPresent
+	}
+	name := image[strings.LastIndex(image, "/")+1:]
+	_, tag, tagged := strings.Cut(name, ":")
+	if !tagged || tag == "latest" {
+		return corev1.PullAlways
+	}
+	return corev1.PullIfNotPresent
 }
 
 func (r *PoolerReconciler) buildService(pooler *mysqlv1alpha1.Pooler) *corev1.Service {
 	ports := []corev1.ServicePort{{
 		Name:       poolerMainPortName,
+		Protocol:   corev1.ProtocolTCP,
 		Port:       poolerMainPort,
 		TargetPort: intstr.FromInt32(poolerContainerMainPort),
 	}}
 	if pooler.ReadOnlyPortEnabled() {
 		ports = append(ports, corev1.ServicePort{
 			Name:       poolerReadOnlyPortName,
+			Protocol:   corev1.ProtocolTCP,
 			Port:       poolerReadOnlyPort,
 			TargetPort: intstr.FromInt32(poolerContainerReadOnlyPort),
 		})
 	}
 	labels := poolerLabels(pooler)
 	var annotations map[string]string
-	spec := corev1.ServiceSpec{Type: corev1.ServiceTypeClusterIP}
+	// Fields the API server defaults are set here so an unchanged Service
+	// compares equal and reconcile sends no Update. A template may override
+	// them.
+	spec := corev1.ServiceSpec{
+		Type:                  corev1.ServiceTypeClusterIP,
+		SessionAffinity:       corev1.ServiceAffinityNone,
+		InternalTrafficPolicy: ptr.To(corev1.ServiceInternalTrafficPolicyCluster),
+	}
 	if t := pooler.Spec.ServiceTemplate; t != nil {
 		if meta := t.ObjectMeta; meta != nil {
 			labels = mergeStringMaps(labels, meta.Labels)
@@ -479,12 +610,14 @@ func (r *PoolerReconciler) ensurePoolerService(ctx context.Context, pooler *mysq
 		desired := r.buildService(pooler)
 		service.Labels = desired.Labels
 		service.Annotations = desired.Annotations
-		// Preserve the cluster-assigned ClusterIP across updates.
-		clusterIP := service.Spec.ClusterIP
-		clusterIPs := service.Spec.ClusterIPs
+		// Preserve what the API server allocated: the ClusterIP and its IP
+		// families.
+		current := service.Spec
 		service.Spec = desired.Spec
-		service.Spec.ClusterIP = clusterIP
-		service.Spec.ClusterIPs = clusterIPs
+		service.Spec.ClusterIP = current.ClusterIP
+		service.Spec.ClusterIPs = current.ClusterIPs
+		service.Spec.IPFamilies = current.IPFamilies
+		service.Spec.IPFamilyPolicy = current.IPFamilyPolicy
 		return controllerutil.SetControllerReference(pooler, service, r.Scheme)
 	})
 	return err
