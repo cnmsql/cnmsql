@@ -85,12 +85,14 @@ var _ = Describe("Pooler", Ordered, Label("feature"), func() {
 
 		By("logging in on the replacement pod directly")
 		primary := clusterPrimary(e.cluster)
+		// A pod IP skips the Service, so dial the container ports: ProxySQL
+		// listens on 6033 and 6034, which the Service exposes as 3306 and 3307.
 		Eventually(func(g Gomega) {
 			ip := podIP(g, replacement)
-			out, err := e.queryAt(ip, 3306, e.user, e.password, true, e.f.primaryProbe())
+			out, err := e.queryAt(ip, 6033, e.user, e.password, true, e.f.primaryProbe())
 			g.Expect(err).NotTo(HaveOccurred(), out)
 			g.Expect(out).To(Equal(primary))
-			out, err = e.queryAt(ip, 3307, e.user, e.password, true, "SELECT @@hostname;")
+			out, err = e.queryAt(ip, 6034, e.user, e.password, true, "SELECT @@hostname;")
 			g.Expect(err).NotTo(HaveOccurred(), out)
 			g.Expect(out).NotTo(Or(BeEmpty(), Equal(primary)))
 		}, e2eTimeout(60*time.Second), 3*time.Second).Should(Succeed())
