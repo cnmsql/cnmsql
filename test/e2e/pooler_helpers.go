@@ -355,7 +355,13 @@ func (e *poolerEnv) insertOp() poolerLoopOp {
 type poolerLoop struct {
 	e    *poolerEnv
 	name string
+	tags []string
 }
+
+// poolerLoopTail is how many more successes every op must log after stop is
+// called. It proves the loop kept succeeding after whatever the spec did, and
+// gives the gap checks enough samples even when the disruption was quick.
+const poolerLoopTail = 10
 
 // startLoop starts the loop as the tenant user over TLS and waits until every
 // op has succeeded once.
@@ -384,6 +390,9 @@ MYSQL_PWD='%[3]s' setsid bash /tmp/%[1]s.sh </dev/null >/dev/null 2>&1 &`, name,
 	Expect(err).NotTo(HaveOccurred())
 
 	l := &poolerLoop{e: e, name: name}
+	for _, op := range ops {
+		l.tags = append(l.tags, op.tag)
+	}
 	// A failed spec must not leave the loop writing into the next one.
 	DeferCleanup(func() {
 		_, _ = kubectl("exec", e.client, "-n", testNamespace, "--", "touch", "/tmp/"+name+".stop")
@@ -404,9 +413,24 @@ func (l *poolerLoop) log() string {
 	return out
 }
 
-// stop stops the loop, waits for it to exit and returns its parsed log.
+// okCount is how many successful rounds of tag the loop has logged so far.
+func (l *poolerLoop) okCount(tag string) int {
+	out, _ := kubectl("exec", l.e.client, "-n", testNamespace, "--", "sh", "-c",
+		fmt.Sprintf("grep -c ' %s ok$' /tmp/%s.log || true", tag, l.name))
+	n, _ := strconv.Atoi(strings.TrimSpace(out))
+	return n
+}
+
+// stop lets every op succeed poolerLoopTail more times, then stops the loop,
+// waits for it to exit and returns its parsed log.
 func (l *poolerLoop) stop() poolerLoopLog {
 	GinkgoHelper()
+	for _, tag := range l.tags {
+		want := l.okCount(tag) + poolerLoopTail
+		Eventually(func() int { return l.okCount(tag) }, e2eTimeout(time.Minute), time.Second).
+			Should(BeNumerically(">=", want),
+				func() string { return fmt.Sprintf("the %q loop stopped succeeding; loop log:\n%s", tag, l.log()) })
+	}
 	_, err := kubectl("exec", l.e.client, "-n", testNamespace, "--", "touch", "/tmp/"+l.name+".stop")
 	Expect(err).NotTo(HaveOccurred())
 	Eventually(func() error {
