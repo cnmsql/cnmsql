@@ -494,6 +494,53 @@ func TestReconcileInstancesRecreatesAllMembersAfterTotalOutage(t *testing.T) {
 	}
 }
 
+// TestReconcileInstancesRecreatesAllMembersInFullOutagePhase covers the
+// FullOutage phase with a recorded primary. The last-seen primary is not brought
+// up alone: it can be behind another member, so every member must come up and
+// report its GTID before a re-bootstrap survivor is chosen.
+func TestReconcileInstancesRecreatesAllMembersInFullOutagePhase(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	cluster := grCluster(&mysqlv1alpha1.GroupReplicationStatus{
+		GroupName:    "group-uuid",
+		Bootstrapped: true,
+		HasQuorum:    false,
+	})
+	cluster.Status.Phase = topology.PhaseFullOutage
+	cluster.Status.CurrentPrimary = instanceName(cluster, 2)
+	scheme := testScheme(t)
+	plan := testPlan()
+	plan.Instances = 3
+	plan.PrimaryName = instanceName(cluster, 2)
+
+	objects := []client.Object{cluster}
+	for i := 1; i <= plan.Instances; i++ {
+		objects = append(objects, &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+			Name:      plan.instanceFor(cluster, i).PVCName,
+			Namespace: cluster.Namespace,
+		}})
+	}
+	reconciler := &ClusterReconciler{
+		Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build(),
+		Scheme: scheme,
+	}
+	observed := observedCluster{Plan: plan, PrimaryName: plan.PrimaryName, Phase: topology.PhaseFullOutage}
+
+	// Members restart NotReady (none can be ONLINE before the re-bootstrap), so
+	// run the passes a real reconcile loop would.
+	for range plan.Instances {
+		if _, err := reconciler.reconcileInstances(ctx, cluster, plan, observed); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 1; i <= plan.Instances; i++ {
+		name := instanceName(cluster, i)
+		if err := reconciler.Get(ctx, types.NamespacedName{Namespace: cluster.Namespace, Name: name}, &corev1.Pod{}); err != nil {
+			t.Fatalf("pod %s should be recreated during FullOutage: %v", name, err)
+		}
+	}
+}
+
 // TestReconcileInstancesFinishesPartialTotalOutageRestart covers the real
 // multi-reconcile sequence: members 1 and 2 have already been recreated but
 // cannot become Ready before re-bootstrap, while member 3 is still missing.

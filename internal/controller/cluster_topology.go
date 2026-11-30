@@ -50,23 +50,12 @@ func (r *ClusterReconciler) reconcileInstances(ctx context.Context, cluster *mys
 		return false, err
 	}
 
-	// A total outage (every member down, group view gone) recovers by re-forming
-	// the group from the last-seen primary alone — not by racing every member up at
-	// once and hoping. Bring only that primary up first; once it re-bootstraps and
-	// regains quorum the phase leaves FullOutage and the remaining members rejoin
-	// through normal, donor-gated provisioning below. With no recorded primary we
-	// fall through to ordinal-order provisioning (the all-GTIDs re-bootstrap bar
-	// still guards safety).
-	if observed.Phase == topology.PhaseFullOutage && cluster.Status.CurrentPrimary != "" {
-		if ordinal, ok := instanceOrdinal(cluster, cluster.Status.CurrentPrimary); ok {
-			if _, err := r.ensureInstance(ctx, cluster, plan, plan.instanceFor(cluster, ordinal), false); err != nil {
-				return false, err
-			}
-			// Provisioning is intentionally incomplete: hold here until the primary
-			// re-forms the group and quorum returns, then a later pass provisions the rest.
-			return false, nil
-		}
-	}
+	// A total outage (every member down, group view gone) needs every member back
+	// up before the group is re-formed: the re-bootstrap survivor is the member
+	// whose GTID set dominates all the others, and that is not always the
+	// last-seen primary. So there is no primary-first shortcut here; gateInstance
+	// lets each member restart from its own volume without waiting for the
+	// previous one to be ready.
 
 	// The elected primary is rolled last: a cluster-wide change (config, seed,
 	// scale) rolls every replica first, one at a time, and only takes the primary
@@ -177,7 +166,9 @@ func (r *ClusterReconciler) gateInstance(
 	// re-bootstrap happens. Without this exception, the first restarted-but-NotReady
 	// Pod blocks reconciliation before the remaining missing Pods are recreated.
 	quorumRecoveryBlocked := cluster.IsGroupReplication() &&
-		cluster.Status.Phase == topology.PhaseBlocked &&
+		(cluster.Status.Phase == topology.PhaseBlocked ||
+			cluster.Status.Phase == topology.PhaseFullOutage ||
+			observed.Phase == topology.PhaseFullOutage) &&
 		cluster.Status.GroupReplication != nil &&
 		cluster.Status.GroupReplication.Bootstrapped &&
 		!cluster.Status.GroupReplication.HasQuorum

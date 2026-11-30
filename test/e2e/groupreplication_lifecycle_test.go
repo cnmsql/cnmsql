@@ -210,10 +210,10 @@ var _ = Describe("Group Replication lifecycle", Ordered, Label("feature", "heavy
 		// A --wait=false delete terminates gracefully, so the group keeps quorum for
 		// the termination grace period; only once every member is gone does the
 		// operator surface FullOutage, and it then auto re-bootstraps from the
-		// last-seen primary (no annotation required). phase==FullOutage already
+		// most advanced member (no annotation required). phase==FullOutage already
 		// implies hasQuorum=false, so the phase is the unambiguous detection signal —
 		// polling it directly (and fast) avoids racing two separate status reads.
-		By("verifying the operator surfaces FullOutage then auto re-forms the group from the last-seen primary")
+		By("verifying the operator surfaces FullOutage then auto re-forms the group from the most advanced member")
 		sawFullOutage := false
 		Eventually(func(g Gomega) {
 			phase, err := clusterField(cluster, "{.status.phase}")

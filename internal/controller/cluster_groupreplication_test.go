@@ -269,6 +269,36 @@ func TestIsFullOutageIgnoresStalePersistedQuorum(t *testing.T) {
 	}
 }
 
+// While a member rejoins a freshly re-bootstrapped group the view is one ONLINE
+// member out of two, which the observer does not accept as quorate, so no group
+// view is reported. That is not a total outage: a member reporting itself ONLINE
+// means the group exists, and declaring FullOutage there would re-arm the
+// re-bootstrap on every such join.
+func TestIsFullOutageFalseWhileAMemberReportsOnline(t *testing.T) {
+	t.Parallel()
+	cluster := grCluster(&mysqlv1alpha1.GroupReplicationStatus{Bootstrapped: true, ObservedViewMax: 0})
+	cluster.Spec.Instances = 3
+	cluster.Status.EstablishedAt = &metav1.Time{Time: time.Now()}
+
+	survivor := &webserver.Status{InstanceName: "demo-2", IsReady: true, Role: webserver.RolePrimary}
+	survivor.GroupReplication = &webserver.GroupReplicationMemberStatus{
+		MemberID: "uuid-2",
+		State:    groupreplication.MemberStateOnline,
+		Role:     groupreplication.MemberRolePrimary,
+		Members: []webserver.GroupReplicationMember{
+			{MemberID: "uuid-2", State: groupreplication.MemberStateOnline, Role: groupreplication.MemberRolePrimary},
+			{MemberID: "uuid-1", State: groupreplication.MemberStateRecovering, Role: groupreplication.MemberRoleSecondary},
+		},
+	}
+	observed := observedCluster{
+		GroupReplication: nil,
+		StatusByInstance: map[string]*webserver.Status{"demo-2": survivor},
+	}
+	if isFullOutage(cluster, observed) {
+		t.Fatal("isFullOutage must be false while a member reports itself ONLINE")
+	}
+}
+
 // Once handleQuorumRecovery resets ObservedViewMax to 0, the cluster must stay in
 // FullOutage until the survivor re-forms the group — otherwise the auto-recovery
 // retry loop and the in-Pod stand-down are abandoned mid-recovery.

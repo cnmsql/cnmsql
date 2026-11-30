@@ -421,7 +421,7 @@ func evaluateReadOnlyProtection(observed observedCluster) (bool, []string) {
 func (o *observedCluster) computeClusterPhase(cluster *mysqlv1alpha1.Cluster, plan clusterPlan) {
 	if isFullOutage(cluster, *o) {
 		o.Phase = topology.PhaseFullOutage
-		o.PhaseReason = "all members are down; re-bootstrapping the group from the last-seen primary"
+		o.PhaseReason = "all members are down; re-bootstrapping the group from the most advanced member"
 		o.Ready = false
 		o.Progressing = false
 	} else if isQuorumLost(cluster, *o) {
@@ -1130,7 +1130,7 @@ func (r *ClusterReconciler) recordPhaseEvents(latest *mysqlv1alpha1.Cluster, bef
 	if observed.Phase == topology.PhaseFullOutage && before.Status.Phase != topology.PhaseFullOutage {
 		if r.Recorder != nil {
 			r.Recorder.Event(latest, corev1.EventTypeWarning, "FullOutage",
-				"All members are down; re-bootstrapping the group from the last-seen primary")
+				"All members are down; re-bootstrapping the group from the most advanced member")
 		}
 	}
 	if r.Recorder != nil && observed.StorageObserved {
@@ -1316,8 +1316,8 @@ func isQuorumLost(cluster *mysqlv1alpha1.Cluster, observed observedCluster) bool
 // isFullOutage reports whether a Group Replication cluster has lost quorum with
 // no ONLINE member anywhere: a total outage where the group view is gone. This
 // is the subset of quorum loss that force_members cannot fix (there is no live
-// view to reset), so the group must be re-bootstrapped from the last-seen
-// primary. A partial quorum loss — some members still ONLINE — stays Blocked and
+// view to reset), so the group must be re-bootstrapped from its most advanced
+// member. A partial quorum loss — some members still ONLINE — stays Blocked and
 // recovers via force_members instead.
 func isFullOutage(cluster *mysqlv1alpha1.Cluster, observed observedCluster) bool {
 	if !cluster.IsGroupReplication() {
@@ -1334,6 +1334,16 @@ func isFullOutage(cluster *mysqlv1alpha1.Cluster, observed observedCluster) bool
 			if m.State == groupreplication.MemberStateOnline {
 				return false
 			}
+		}
+	}
+	// The group view above is only reported when a member sees a majority of
+	// ONLINE members. While a member rejoins a freshly re-bootstrapped group the
+	// view is one ONLINE member and one RECOVERING, so none is reported, yet the
+	// group exists. A member that reports itself ONLINE rules out a total outage.
+	for _, status := range observed.StatusByInstance {
+		if status != nil && status.GroupReplication != nil &&
+			status.GroupReplication.State == groupreplication.MemberStateOnline {
+			return false
 		}
 	}
 	// No ONLINE member anywhere. Treat as a total outage only once the cluster was

@@ -146,18 +146,12 @@ func (r *Reconciler) ComputeForceQuorumRecovery(
 	// most-advanced reachable member instead. See computeRebootstrap for the
 	// stricter safety bar this requires.
 	if len(online) == 0 {
-		// Total outage: no live view to reset. In single-primary GR the last-seen
-		// primary holds every committed transaction, so re-form the group from it.
-		// Trusting it is what lets the operator bring that one member up first
-		// instead of racing every member up to compare GTIDs (see the FullOutage
-		// phase). Fall back to the strict all-GTIDs dominance bar only when no
-		// primary was ever recorded.
-		if primary := cluster.Status.CurrentPrimary; primary != "" {
-			return &topology.ForceQuorumRecovery{
-				Action:   topology.QuorumRecoveryRebootstrap,
-				Survivor: primary,
-			}
-		}
+		// Total outage: no live view to reset. The last-seen primary is not
+		// trusted on its own. A primary killed between the group delivering a
+		// transaction and its own local commit restarts without it, while a
+		// secondary that applied it keeps it; a group re-formed from that primary
+		// can never take the secondary back. So every member's GTID is compared,
+		// and the last-seen primary only breaks ties.
 		return r.computeRebootstrap(cluster, gtidByInstance)
 	}
 
@@ -188,7 +182,7 @@ func (r *Reconciler) computeRebootstrap(
 	cluster *mysqlv1alpha1.Cluster,
 	gtidByInstance map[string]string,
 ) *topology.ForceQuorumRecovery {
-	survivor, ok := selectRebootstrapSurvivor(gtidByInstance, cluster.Spec.Instances)
+	survivor, ok := selectRebootstrapSurvivor(gtidByInstance, cluster.Spec.Instances, cluster.Status.CurrentPrimary)
 	if !ok {
 		return nil
 	}
@@ -201,11 +195,13 @@ func (r *Reconciler) computeRebootstrap(
 // selectRebootstrapSurvivor picks the member to re-bootstrap a group from after a
 // total outage. It requires gtid_executed for every configured instance (a
 // missing or unreachable member could hold transactions the survivor lacks, and
-// re-bootstrapping from a behind member would silently drop them) and returns the
-// lexically-first member whose set dominates all others. Iteration is sorted so
-// the choice is deterministic across reconciles and ties (identical GTID sets).
+// re-bootstrapping from a behind member would silently drop them) and returns a
+// member whose set dominates all others. Several members can dominate when their
+// sets are identical: preferred (the last-seen primary) wins such a tie so the
+// primary stays where it was, otherwise the lexically-first member does.
+// Iteration is sorted so the choice is deterministic across reconciles.
 // Returns ok=false when any instance is missing or no member dominates.
-func selectRebootstrapSurvivor(gtidByInstance map[string]string, configured int) (string, bool) {
+func selectRebootstrapSurvivor(gtidByInstance map[string]string, configured int, preferred string) (string, bool) {
 	if configured <= 0 || len(gtidByInstance) < configured {
 		return "", false
 	}
@@ -214,6 +210,9 @@ func selectRebootstrapSurvivor(gtidByInstance map[string]string, configured int)
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	if gtid := gtidByInstance[preferred]; gtid != "" && gtidDominatesAll(gtid, names, preferred, gtidByInstance) {
+		return preferred, true
+	}
 	for _, candidate := range names {
 		candidateGTID := gtidByInstance[candidate]
 		if candidateGTID == "" {
