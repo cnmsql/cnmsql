@@ -36,6 +36,41 @@ func teardownS3Client() {
 	deleteManifest(s3ToolboxName, s3ToolboxManifest())
 }
 
+// objectStoreDown takes the private object store down (see
+// setupPrivateObjectStore) and waits until it serves nothing.
+func objectStoreDown() {
+	GinkgoHelper()
+	By("scaling the object store down to simulate an outage")
+	_, err := kubectl("scale", "deployment/"+objectStoreName, "-n", currentObjectStoreNamespace, "--replicas=0")
+	Expect(err).NotTo(HaveOccurred(), "Failed to scale the object store down")
+	Eventually(func(g Gomega) {
+		ready, err := kubectl("get", "deployment/"+objectStoreName, "-n", currentObjectStoreNamespace,
+			"-o", "jsonpath={.status.availableReplicas}")
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(ready).To(BeEmpty(), "The object store still has available replicas")
+	}, e2eTimeout(2*time.Minute), 3*time.Second).Should(Succeed())
+}
+
+// objectStoreUp brings the private object store back and waits until it
+// serves the bucket again.
+func objectStoreUp() {
+	GinkgoHelper()
+	By("restoring the object store and waiting for it to come back")
+	_, err := kubectl("scale", "deployment/"+objectStoreName, "-n", currentObjectStoreNamespace, "--replicas=1")
+	Expect(err).NotTo(HaveOccurred(), "Failed to scale the object store back up")
+	_, err = kubectl("wait", "deployment/"+objectStoreName, "-n", currentObjectStoreNamespace,
+		"--for=condition=Available", "--timeout=3m")
+	Expect(err).NotTo(HaveOccurred(), "The object store did not come back")
+	// The Deployment reports Available as soon as the S3 port answers its
+	// health check, which can be a moment before the store will serve a
+	// bucket write. mkdir is idempotent, so poll rather than fail the spec
+	// on that window.
+	Eventually(func() error {
+		_, err := rcloneExec("mkdir", s3Remote+":"+objectStoreBucket)
+		return err
+	}, e2eTimeout(2*time.Minute), 3*time.Second).Should(Succeed(), "Failed to recreate the bucket")
+}
+
 // s3Exec runs a command in the toolbox pod and returns its combined output.
 func s3Exec(args ...string) (string, error) {
 	full := append([]string{"exec", "deploy/" + s3ToolboxName, "-n", testNamespace, "--"}, args...)
