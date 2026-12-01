@@ -233,9 +233,6 @@ type Client struct {
 	// listV1 is set once a ListObjectsV2 call has been rejected by the endpoint,
 	// after which every listing uses the V1 API. See listObjects.
 	listV1 atomic.Bool
-	// unconditional is set once the endpoint rejected a conditional PUT as not
-	// implemented, after which PutJSONIf writes unconditionally. See PutJSONIf.
-	unconditional atomic.Bool
 }
 
 // NewClient builds an object-store client from cfg.
@@ -663,6 +660,23 @@ func (c *Client) Exists(ctx context.Context, bucket, key string) (bool, error) {
 		return false, nil
 	}
 	return false, fmt.Errorf("stat s3://%s/%s: %w", bucket, key, err)
+}
+
+// GetJSONIfExists downloads bucket/key and unmarshals it into v, reporting
+// false when the key is not there.
+//
+// It is one GET. Reading through the SDK object's Stat first would issue a HEAD
+// and then a GET carrying If-Match with the HEAD's ETag, which a store that
+// serves two versions of a freshly overwritten object at once (OpenStack
+// Swift) fails with 412.
+func (c *Client) GetJSONIfExists(ctx context.Context, bucket, key string, v any) (bool, error) {
+	if err := c.GetJSON(ctx, bucket, key, v); err != nil {
+		if IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 // GetJSON downloads bucket/key and unmarshals it into v.

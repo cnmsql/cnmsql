@@ -19,6 +19,7 @@ package binlog
 import (
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/cnmsql/cnmsql/pkg/management/mysql/objectstore"
@@ -50,18 +51,27 @@ func fencedArchiver(t *testing.T, store Store, generation int64, ok bool) (*Arch
 }
 
 // A demoted primary finishing a pass after its successor wrote the index must
-// not judge the successor's segment against its own executed set.
+// not judge the successor's segment against its own executed set, nor write
+// the index at all: the successor is its only writer now, and folds the file
+// in from this segment's status.
 func TestDemotedPrimaryDoesNotJudgeANewerGeneration(t *testing.T) {
 	t.Parallel()
 	store := newMemStore()
 	seedIndex(t, store, successorIndex())
+	before := readIndex(t, store)
 	a, src, logs := fencedArchiver(t, store, 4, true)
 
 	res, err := a.ArchivePending(context.Background(), logs)
-	if err != nil {
-		t.Fatal(err)
+	if !errors.Is(err, ErrSuperseded) {
+		t.Fatalf("err = %v, want ErrSuperseded", err)
+	}
+	if a.index != nil {
+		t.Fatal("a superseded primary kept its copy of the index")
 	}
 	idx := readIndex(t, store)
+	if !reflect.DeepEqual(idx, before) {
+		t.Fatalf("a superseded primary wrote the index: %+v", idx)
+	}
 	for _, seg := range idx.Segments {
 		if seg.Fork != nil {
 			t.Fatalf("segment %s got fork %+v from a superseded primary", seg.ServerUUID, seg.Fork)

@@ -188,22 +188,23 @@ func TestPromotedPrimaryWithNothingToShip(t *testing.T) {
 	}
 }
 
-// A file left out is decoded once, and the index is not read again on every
-// pass.
+// A file left out is decoded once, and judged against the primary's own copy
+// of the index, not a read of the stored one.
 func TestCoveredFileIsJudgedCheaply(t *testing.T) {
 	t.Parallel()
 	p := newPromoted(t, otherUUID+":1-30,"+testUUID+":1-5", true)
 	p.archive()
 	scans := p.scans
 
-	// Within the refresh interval a change to the index goes unseen.
+	// Only the primary writes the index: a change to the stored copy is not
+	// read back.
 	p.setOldPrimaryCoverage(otherUUID + ":1-14:18-30," + testUUID + ":1-5")
 	p.archive()
 	if p.scans != scans {
 		t.Errorf("decoded %d more files on the second pass", p.scans-scans)
 	}
 	if got := archivedNames(p.store); len(got) != 0 {
-		t.Errorf("shipped %v: the coverage was read again within its refresh interval", got)
+		t.Errorf("shipped %v: the stored index was read back", got)
 	}
 }
 
@@ -215,14 +216,25 @@ func TestCoveredFileShipsOnceTheCoverageShrinks(t *testing.T) {
 	p.archive()
 	scans := p.scans
 
-	p.setOldPrimaryCoverage(otherUUID + ":1-14:18-30," + testUUID + ":1-5")
-	p.now = p.now.Add(coverageRefresh)
+	ctx := context.Background()
+	request := objectstore.RetentionRequest{Binlogs: map[string][]string{otherUUID: {"binlog.000050"}}}
+	if err := p.store.PutJSON(ctx, testObjectStore.Bucket,
+		objectstore.RetentionRequestKey(testObjectStore, "demo"), &request); err != nil {
+		t.Fatal(err)
+	}
+	// The next index write once the request is due for a read (here one with
+	// nothing else to write, as the periodic check makes) applies it.
+	p.now = p.now.Add(indexRefresh)
+	if err := p.a.writeIndex(ctx, 0, func(*objectstore.ArchiveIndex) (bool, error) { return false, nil }); err != nil {
+		t.Fatal(err)
+	}
 	p.archive()
-	if got, want := archivedNames(p.store), []string{"binlog.000001"}; !slices.Equal(got, want) {
+	want := []string{"binlog.000001", "binlog.000002", "binlog.000003"}
+	if got := archivedNames(p.store); !slices.Equal(got, want) {
 		t.Fatalf("shipped %v, want %v", got, want)
 	}
 	if p.scans != scans {
-		t.Errorf("decoded the file again (%d scans) to ship it", p.scans-scans)
+		t.Errorf("decoded the files again (%d scans) to ship them", p.scans-scans)
 	}
 }
 
@@ -237,20 +249,20 @@ func TestPromotedPrimaryShipsEverythingWithoutCoverage(t *testing.T) {
 	}
 }
 
-// The coverage read while primary does not survive a demotion.
-func TestForgetCoverageReadsTheIndexAgain(t *testing.T) {
+// The index loaded while primary does not survive a demotion.
+func TestForgetIndexLoadsTheIndexAgain(t *testing.T) {
 	t.Parallel()
 	p := newPromoted(t, otherUUID+":1-14", true)
 	p.archive()
 	if got := len(archivedNames(p.store)); got != 3 {
 		t.Fatalf("shipped %d files, want all three", got)
 	}
-	if p.a.coverageAt.IsZero() {
-		t.Fatal("the coverage was never read")
+	if p.a.index == nil {
+		t.Fatal("the index was never loaded")
 	}
-	p.a.ForgetCoverage()
-	if !p.a.coverageAt.IsZero() {
-		t.Fatal("the coverage outlived ForgetCoverage")
+	p.a.ForgetIndex()
+	if p.a.index != nil {
+		t.Fatal("the index outlived ForgetIndex")
 	}
 }
 

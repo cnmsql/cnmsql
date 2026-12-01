@@ -287,7 +287,7 @@ func TestApplyBinlogExpiryDeletesFilesConcurrentlyAndEachManifestLast(t *testing
 		plan.DeleteBinlogKeys = append(plan.DeleteBinlogKeys, name, name+".json")
 	}
 	store := mysqlv1alpha1.S3ObjectStore{Bucket: "binlogs", Path: "archive"}
-	if err := ApplyBinlogExpiry(context.Background(), testClient(t, srv.URL), store, "demo", plan); err != nil {
+	if err := ApplyBinlogExpiry(context.Background(), testClient(t, srv.URL), store, plan); err != nil {
 		t.Fatal(err)
 	}
 
