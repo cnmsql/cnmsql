@@ -1130,6 +1130,11 @@ func (c *Controller) DropUser(ctx context.Context, req user.DropUserRequest) err
 	return c.users.DropUser(ctx, req)
 }
 
+// ListPoolerUsers reports the accounts a pooler can proxy and those it skips.
+func (c *Controller) ListPoolerUsers(ctx context.Context) (*user.PoolerUsersResponse, error) {
+	return c.users.ListPoolerUsers(ctx)
+}
+
 // ListUsers reports the managed MySQL users and their attributes.
 func (c *Controller) ListUsers(ctx context.Context) (*user.ListUsersResponse, error) {
 	return c.users.ListUsers(ctx)
@@ -1191,6 +1196,7 @@ func (c *Controller) role(state *replication.ReplicaState) webserver.Role {
 
 // Ensure Controller satisfies the control API contract.
 var _ webserver.InstanceController = (*Controller)(nil)
+var _ webserver.PoolerUserLister = (*Controller)(nil)
 
 // argumentTypeErrorNumber is MySQL's ER_INCORRECT_GLOBAL_LOCAL_VAR (Error
 // 1232), raised when a prepared-statement parameter cannot be coerced to the

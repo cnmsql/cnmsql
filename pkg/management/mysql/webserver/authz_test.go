@@ -58,6 +58,7 @@ func TestAuthorizeClients(t *testing.T) {
 		{"peer cannot create users", http.MethodPost, "/user/create", peer, http.StatusForbidden},
 		{"peer cannot read status", http.MethodGet, "/status", peer, http.StatusForbidden},
 		{"peer cannot post to the backup route", http.MethodPost, "/cluster/backup", peer, http.StatusForbidden},
+		{"peer cannot list pooler users", http.MethodGet, "/pooler/users", peer, http.StatusForbidden},
 		{"lookalike common name is a peer", http.MethodPost, "/promote", OperatorCommonName + " ", http.StatusForbidden},
 		{"no client certificate", http.MethodGet, "/cluster/backup", "", http.StatusUnauthorized},
 	}
@@ -146,5 +147,33 @@ func TestAuthorizeClientsOverMutualTLS(t *testing.T) {
 	}
 	if got := call(opCert, opKey, http.MethodPost, "/instance/manager/upgrade"); got != http.StatusOK {
 		t.Fatalf("operator manager upgrade: status = %d", got)
+	}
+}
+
+func TestAuthorizeClientsPoolerIdentity(t *testing.T) {
+	ok := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	handler := AuthorizeClients(ok)
+	cases := []struct {
+		name, method, path string
+		want               int
+	}{
+		{"pooler lists users", http.MethodGet, "/pooler/users", http.StatusOK},
+		{"pooler cannot list managed users", http.MethodGet, "/user/list", http.StatusForbidden},
+		{"pooler cannot stream a backup", http.MethodGet, "/cluster/backup", http.StatusForbidden},
+		{"pooler cannot post to its route", http.MethodPost, "/pooler/users", http.StatusForbidden},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, requestAs(tc.method, tc.path, PoolerCommonName))
+			if rec.Code != tc.want {
+				t.Fatalf("status = %d, want %d", rec.Code, tc.want)
+			}
+		})
+	}
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, requestAs(http.MethodGet, "/pooler/users", OperatorCommonName))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("operator status = %d, want 200", rec.Code)
 	}
 }
