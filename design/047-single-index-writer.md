@@ -71,6 +71,12 @@ the pass reported as superseded (the existing `ForkReport.Superseded`). A stale
 read can only show an older generation, never a newer one, so the fence never
 fires wrongly; it can miss, which is the same window the previous design had.
 
+The in-memory copy is fenced the same way: a copy that carries a generation
+above this primary's (loaded while a newer primary owned the index) is never
+written back, even when the stored index reads older by then. Writing it would
+republish a generation this primary does not own and fence it out of its own
+index for good. The copy is dropped and the next pass reloads.
+
 ### 2. Catching up on load
 
 The copy loaded at promotion may itself be stale. Each segment's

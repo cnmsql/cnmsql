@@ -146,3 +146,37 @@ func TestCheckForksIsFenced(t *testing.T) {
 		t.Fatalf("fork = %+v", seg.Fork)
 	}
 }
+
+// A copy loaded while a newer generation owned the index is never written
+// back, even once the stored index is older again: that would republish the
+// newer generation and fence this primary out for good. The next pass reloads
+// the stored index and judges it.
+func TestPrimaryDoesNotWriteBackANewerGeneration(t *testing.T) {
+	t.Parallel()
+	store := newMemStore()
+	seedIndex(t, store, successorIndex())
+	a, _, logs := fencedArchiver(t, store, 4, true)
+	if err := a.loadIndex(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	older := successorIndex()
+	older.Generation = 4
+	seedIndex(t, store, older)
+
+	if _, err := a.ArchivePending(context.Background(), logs); !errors.Is(err, ErrSuperseded) {
+		t.Fatalf("err = %v, want ErrSuperseded", err)
+	}
+	if got := readIndex(t, store); got.Generation != 4 {
+		t.Fatalf("index generation = %d, want 4: the newer copy was written back", got.Generation)
+	}
+	if report, err := a.CheckForks(context.Background()); err != nil || report.Superseded {
+		t.Fatalf("report = %+v, err = %v, want the stored index judged", report, err)
+	}
+	got := readIndex(t, store)
+	if got.Generation != 4 {
+		t.Fatalf("index generation = %d, want 4", got.Generation)
+	}
+	if seg := segmentByUUID(t, got, successorUUID); seg.Fork == nil {
+		t.Fatal("the primary did not judge the segment once it owned the index")
+	}
+}

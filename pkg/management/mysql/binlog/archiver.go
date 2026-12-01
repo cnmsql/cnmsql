@@ -659,6 +659,9 @@ func (a *Archiver) updateIndex(
 		pass.report = &report
 		return true, nil
 	})
+	if errors.Is(err, ErrSuperseded) {
+		pass.report = &ForkReport{Superseded: true}
+	}
 	if err != nil {
 		return fmt.Errorf("binlog: updating archive index: %w", err)
 	}
@@ -709,12 +712,20 @@ const indexRefresh = 5 * time.Minute
 // Before writing it reads the stored index for its generation alone: a newer
 // one means a newer primary owns the index, and this one stops writing it
 // (ErrSuperseded). A stale read only shows an older generation, so the fence
-// never fires wrongly.
+// never fires wrongly. A copy loaded with a newer generation is refused the
+// same way, and reloaded on the next pass.
 func (a *Archiver) writeIndex(
 	ctx context.Context, generation int64, mutate func(*objectstore.ArchiveIndex) (bool, error),
 ) error {
 	if err := a.loadIndex(ctx); err != nil {
 		return err
+	}
+	// A copy a newer generation stamped is not this primary's to write back,
+	// whatever the stored index says by now: writing it would republish that
+	// generation, and fence this primary out of its own index.
+	if a.index.Generation > generation {
+		a.ForgetIndex()
+		return ErrSuperseded
 	}
 	next, err := a.index.Clone()
 	if err != nil {
