@@ -70,6 +70,11 @@ const sidebars = {
     },
     {
       type: 'doc',
+      id: 'pooler',
+      label: 'Pooler (ProxySQL)',
+    },
+    {
+      type: 'doc',
       id: 'deployment-modes',
       label: 'Deployment Modes',
     },

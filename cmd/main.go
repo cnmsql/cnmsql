@@ -28,6 +28,7 @@ import (
 	mysqlv1alpha1 "github.com/cnmsql/cnmsql/api/v1alpha1"
 	"github.com/cnmsql/cnmsql/internal/cmd/manager/bootstrap"
 	"github.com/cnmsql/cnmsql/internal/cmd/manager/instance"
+	"github.com/cnmsql/cnmsql/internal/cmd/manager/pooler"
 	"github.com/cnmsql/cnmsql/internal/controller"
 	webhookv1alpha1 "github.com/cnmsql/cnmsql/internal/webhook/v1alpha1"
 	mysqlconfig "github.com/cnmsql/cnmsql/pkg/management/mysql/config"
@@ -59,6 +60,7 @@ func main() {
 	var secureMetrics bool
 	var enableHTTP2 bool
 	var operatorImage string
+	var poolerImage string
 	var objectStoreAmbientCredentials bool
 	var extraPlugins []string
 
@@ -234,6 +236,10 @@ func main() {
 					setupLog.Error(err, "Failed to set up webhook", "webhook", "databaseuser")
 					return err
 				}
+				if err := webhookv1alpha1.SetupPoolerWebhookWithManager(mgr); err != nil {
+					setupLog.Error(err, "Failed to set up webhook", "webhook", "pooler")
+					return err
+				}
 				if err := webhookv1alpha1.SetupDatabaseWebhookWithManager(mgr); err != nil {
 					setupLog.Error(err, "Failed to set up webhook", "webhook", "database")
 					return err
@@ -249,6 +255,16 @@ func main() {
 				ObjectStoreAmbientCredentials: objectStoreAmbientCredentials,
 			}).SetupWithManager(mgr); err != nil {
 				setupLog.Error(err, "Failed to create controller", "controller", "logicalrestore")
+				return err
+			}
+			if err := (&controller.PoolerReconciler{
+				Client:            mgr.GetClient(),
+				Scheme:            mgr.GetScheme(),
+				Recorder:          mgr.GetEventRecorderFor("pooler-controller"), //nolint:staticcheck
+				OperatorImageName: operatorImage,
+				PoolerImageName:   poolerImage,
+			}).SetupWithManager(mgr); err != nil {
+				setupLog.Error(err, "Failed to create controller", "controller", "pooler")
 				return err
 			}
 			// +kubebuilder:scaffold:builder
@@ -296,6 +312,9 @@ func main() {
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
 	root.PersistentFlags().StringVar(&operatorImage, "operator-image", "",
 		"Operator image name (used for bootstrap-controller init container)")
+	// Not persistent: only the operator builds Pooler Deployments.
+	root.Flags().StringVar(&poolerImage, "pooler-image", "",
+		"Default ProxySQL image for Poolers that set no spec.imageName (empty: the operator's built-in default)")
 	// Not persistent: only the operator itself builds clients for stores that
 	// Cluster authors choose, the instance subcommands run as the tenant.
 	root.Flags().BoolVar(&objectStoreAmbientCredentials, "object-store-ambient-credentials", false,
@@ -310,6 +329,7 @@ func main() {
 
 	root.AddCommand(bootstrap.NewCommand())
 	root.AddCommand(instance.NewCommand())
+	root.AddCommand(pooler.NewCommand())
 
 	if err := root.Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, "command failed:", err)

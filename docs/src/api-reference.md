@@ -33,6 +33,8 @@ Package v1alpha1 contains API Schema definitions for the mysql v1alpha1 API grou
 - [ImageCatalogList](#imagecataloglist)
 - [LogicalRestore](#logicalrestore)
 - [LogicalRestoreList](#logicalrestorelist)
+- [Pooler](#pooler)
+- [PoolerList](#poolerlist)
 - [ScheduledBackup](#scheduledbackup)
 - [ScheduledBackupList](#scheduledbackuplist)
 
@@ -1294,6 +1296,7 @@ _Appears in:_
 - [DatabaseSpec](#databasespec)
 - [DatabaseUserSpec](#databaseuserspec)
 - [LogicalRestoreSpec](#logicalrestorespec)
+- [PoolerSpec](#poolerspec)
 - [ScheduledBackupSpec](#scheduledbackupspec)
 
 | Field | Description | Default | Validation |
@@ -1571,6 +1574,7 @@ core data types.
 
 
 _Appears in:_
+- [PoolerPodTemplateSpec](#poolerpodtemplatespec)
 - [ServiceAccountTemplate](#serviceaccounttemplate)
 
 | Field | Description | Default | Validation |
@@ -1657,6 +1661,188 @@ _Appears in:_
 | `annotations` _object (keys:string, values:string)_ | Annotations added to the Service. |  | Optional: \{\} <br /> |
 
 
+### Pooler
+
+
+
+Pooler is the Schema for the poolers API
+
+
+
+_Appears in:_
+- [PoolerList](#poolerlist)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `apiVersion` _string_ | `mysql.cnmsql.co/v1alpha1` | | |
+| `kind` _string_ | `Pooler` | | |
+| `kind` _string_ | Kind is a string value representing the REST resource this object represents.<br />Servers may infer this from the endpoint the client submits requests to.<br />Cannot be updated.<br />In CamelCase.<br />More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds |  | Optional: \{\} <br /> |
+| `apiVersion` _string_ | APIVersion defines the versioned schema of this representation of an object.<br />Servers should convert recognized schemas to the latest internal value, and<br />may reject unrecognized values.<br />More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources |  | Optional: \{\} <br /> |
+| `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  | Optional: \{\} <br /> |
+| `spec` _[PoolerSpec](#poolerspec)_ | spec defines the desired state of Pooler |  | Required: \{\} <br /> |
+| `status` _[PoolerStatus](#poolerstatus)_ | status defines the observed state of Pooler |  | Optional: \{\} <br /> |
+
+
+#### PoolerCertificates
+
+
+
+PoolerCertificates names the TLS Secrets of a pooler.
+
+
+
+_Appears in:_
+- [PoolerSpec](#poolerspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `serverTLSSecret` _string_ | ServerTLSSecret is the client-facing certificate (tls.crt/tls.key).<br />Required when the operator issues no certificates for the Cluster and<br />so has no Issuer to sign one (webhook-enforced). |  | Optional: \{\} <br /> |
+| `clientTLSSecret` _string_ | ClientTLSSecret is the certificate the pooler presents to the instance<br />manager and mysqld. It must chain to the Cluster's client CA and carry<br />CN cnmsql-pooler. Required when the operator issues no certificates<br />for the Cluster and so has no Issuer to sign one, and when the Cluster<br />sets spec.certificates.clientCASecret, which the operator's Issuer<br />does not sign with (webhook-enforced). |  | Optional: \{\} <br /> |
+
+
+#### PoolerList
+
+
+
+PoolerList contains a list of Pooler
+
+
+
+
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `apiVersion` _string_ | `mysql.cnmsql.co/v1alpha1` | | |
+| `kind` _string_ | `PoolerList` | | |
+| `kind` _string_ | Kind is a string value representing the REST resource this object represents.<br />Servers may infer this from the endpoint the client submits requests to.<br />Cannot be updated.<br />In CamelCase.<br />More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds |  | Optional: \{\} <br /> |
+| `apiVersion` _string_ | APIVersion defines the versioned schema of this representation of an object.<br />Servers should convert recognized schemas to the latest internal value, and<br />may reject unrecognized values.<br />More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources |  | Optional: \{\} <br /> |
+| `metadata` _[ListMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#listmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
+| `items` _[Pooler](#pooler) array_ |  |  |  |
+
+
+#### PoolerMonitoringConfiguration
+
+
+
+PoolerMonitoringConfiguration configures metrics scraping.
+
+
+
+_Appears in:_
+- [PoolerSpec](#poolerspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `enablePodMonitor` _boolean_ | EnablePodMonitor creates a PodMonitor for the metrics endpoint. |  | Optional: \{\} <br /> |
+
+
+#### PoolerPodTemplateSpec
+
+
+
+PoolerPodTemplateSpec is the user-customisable part of the ProxySQL pods.
+The cluster API has no general pod template type, so this exposes the
+common scheduling and resource knobs rather than a full corev1.PodTemplateSpec.
+
+
+
+_Appears in:_
+- [PoolerSpec](#poolerspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `metadata` _[Metadata](#metadata)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  | Optional: \{\} <br /> |
+| `resources` _[ResourceRequirements](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#resourcerequirements-v1-core)_ | Resources of the ProxySQL container. |  | Optional: \{\} <br /> |
+| `affinity` _[Affinity](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#affinity-v1-core)_ | Affinity rules for the pods. |  | Optional: \{\} <br /> |
+| `nodeSelector` _object (keys:string, values:string)_ | NodeSelector constrains the pods to matching nodes. |  | Optional: \{\} <br /> |
+| `tolerations` _[Toleration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#toleration-v1-core) array_ | Tolerations of the pods. |  | Optional: \{\} <br /> |
+
+
+#### PoolerServer
+
+
+
+PoolerServer is one entry of the computed routing table.
+
+
+
+_Appears in:_
+- [PoolerStatus](#poolerstatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `hostgroup` _string_ | Hostgroup the server is listed in. |  | Enum: [writer splitReader replica] <br /> |
+| `instance` _string_ | Instance is the name of the Cluster instance. |  |  |
+| `host` _string_ | Host is the instance Service DNS name. |  |  |
+| `port` _integer_ | Port of the MySQL listener. |  |  |
+| `state` _string_ | State maps to mysql_servers.status. |  | Enum: [ONLINE OFFLINE_SOFT OFFLINE_HARD] <br /> |
+| `weight` _integer_ | Weight maps to mysql_servers.weight. |  |  |
+
+
+#### PoolerSkippedUser
+
+
+
+PoolerSkippedUser is a MySQL account the pooler does not proxy.
+
+
+
+_Appears in:_
+- [PoolerStatus](#poolerstatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `name` _string_ | Name is the account's user name. |  |  |
+| `host` _string_ | Host is the account's host part, as in mysql.user. |  |  |
+| `reason` _string_ | Reason is why the account is not proxied: one of HostNotWildcard,<br />UnsupportedPlugin, Locked, CertificateRequired. |  |  |
+
+
+#### PoolerSpec
+
+
+
+PoolerSpec defines a ProxySQL deployment in front of one Cluster.
+
+
+
+_Appears in:_
+- [Pooler](#pooler)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `cluster` _[LocalObjectReference](#localobjectreference)_ | Cluster is the Cluster in this namespace the pooler fronts. Immutable. |  |  |
+| `readWriteSplit` _[ReadWriteSplitConfiguration](#readwritesplitconfiguration)_ | ReadWriteSplit sends reads on the main port to replicas. Off by<br />default: every query on the main port goes to the primary. |  | Optional: \{\} <br /> |
+| `readOnlyPort` _boolean_ | ReadOnlyPort exposes the read-only listener (3307, replicas only).<br />Set false for a pooler that reaches only the primary. | true | Optional: \{\} <br /> |
+| `instances` _integer_ | Instances is the number of ProxySQL pods. | 1 | Minimum: 0 <br />Optional: \{\} <br /> |
+| `imageName` _string_ | ImageName overrides the operator's default ProxySQL image. |  | Optional: \{\} <br /> |
+| `proxysql` _[ProxySQLConfiguration](#proxysqlconfiguration)_ | ProxySQL tunes ProxySQL global variables (mysql-* only; admin-* and<br />variables the operator owns are rejected by the webhook). |  | Optional: \{\} <br /> |
+| `template` _[PoolerPodTemplateSpec](#poolerpodtemplatespec)_ | Template customises the ProxySQL pods (resources, affinity, ...),<br />merged over the operator's pod spec. |  | Optional: \{\} <br /> |
+| `serviceTemplate` _[ServiceTemplateSpec](#servicetemplatespec)_ | ServiceTemplate customises the pooler Service. |  | Optional: \{\} <br /> |
+| `monitoring` _[PoolerMonitoringConfiguration](#poolermonitoringconfiguration)_ | Monitoring enables a PodMonitor for the ProxySQL metrics endpoint. |  | Optional: \{\} <br /> |
+| `certificates` _[PoolerCertificates](#poolercertificates)_ | Certificates optionally provides the TLS Secrets. Each one left empty<br />is issued by the operator from the Cluster's CA Issuer. |  | Optional: \{\} <br /> |
+| `paused` _boolean_ | Paused stops accepting new client connections (PROXYSQL PAUSE) without<br />dropping the pods. |  | Optional: \{\} <br /> |
+
+
+#### PoolerStatus
+
+
+
+PoolerStatus defines the observed state of Pooler.
+
+
+
+_Appears in:_
+- [Pooler](#pooler)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `servers` _[PoolerServer](#poolerserver) array_ | Servers is the routing table the operator computed for this pooler;<br />the in-pod manager applies it to mysql_servers. |  | Optional: \{\} <br /> |
+| `skippedUsers` _[PoolerSkippedUser](#poolerskippeduser) array_ | SkippedUsers lists MySQL accounts not proxied, with the reason<br />(host not '%', unsupported plugin, locked). Names only, never hashes. |  | Optional: \{\} <br /> |
+| `instances` _integer_ | Instances is the number of ProxySQL pods. |  | Optional: \{\} <br /> |
+| `readyInstances` _integer_ | ReadyInstances is the number of ready ProxySQL pods. |  | Optional: \{\} <br /> |
+| `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#condition-v1-meta) array_ | Conditions of the Pooler. |  | Optional: \{\} <br /> |
+
+
 #### PrimaryUpdateMethod
 
 _Underlying type:_ _string_
@@ -1693,6 +1879,39 @@ _Appears in:_
 | --- | --- |
 | `unsupervised` | PrimaryUpdateStrategyUnsupervised means that the operator performs the<br />switchover/restart of the primary automatically.<br /> |
 | `supervised` | PrimaryUpdateStrategySupervised means that the operator waits for the user<br />to manually trigger the primary update.<br /> |
+
+
+#### ProxySQLConfiguration
+
+
+
+ProxySQLConfiguration tunes ProxySQL.
+
+
+
+_Appears in:_
+- [PoolerSpec](#poolerspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `parameters` _object (keys:string, values:string)_ | Parameters are ProxySQL global variables (mysql-* only). |  | Optional: \{\} <br /> |
+
+
+#### ReadWriteSplitConfiguration
+
+
+
+ReadWriteSplitConfiguration configures read/write splitting on the main port.
+
+
+
+_Appears in:_
+- [PoolerSpec](#poolerspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `enabled` _boolean_ |  | false | Optional: \{\} <br /> |
+| `consistency` _string_ | Consistency of split reads. Eventual: any ready replica, bounded by<br />the Cluster's maxReadyLag. ReadYourWrites: a replica that has applied<br />the session's last write (rejected by the webhook until implemented). | Eventual | Enum: [Eventual ReadYourWrites] <br />Optional: \{\} <br /> |
 
 
 #### RecoveryTarget
@@ -2137,6 +2356,7 @@ Service.
 _Appears in:_
 - [ManagedService](#managedservice)
 - [ManagedServices](#managedservices)
+- [PoolerSpec](#poolerspec)
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |

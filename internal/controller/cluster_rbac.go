@@ -33,7 +33,10 @@ import (
 	"github.com/cnmsql/cnmsql/internal/controller/topology"
 )
 
-const verbGet = "get"
+const (
+	verbGet   = "get"
+	verbWatch = "watch"
+)
 
 // instanceSecretNames lists the Secrets an instance manager reads: its
 // credentials and any custom monitoring queries. Object-store and replication
@@ -82,7 +85,7 @@ func (r *ClusterReconciler) ensureInstanceRBAC(ctx context.Context, cluster *mys
 			{
 				APIGroups:     []string{mysqlv1alpha1.GroupVersion.Group},
 				Resources:     []string{"clusters"},
-				Verbs:         []string{verbGet, "list", "watch"},
+				Verbs:         []string{verbGet, "list", verbWatch},
 				ResourceNames: []string{cluster.Name},
 			},
 			{
@@ -91,7 +94,7 @@ func (r *ClusterReconciler) ensureInstanceRBAC(ctx context.Context, cluster *mys
 				// expose every Secret in the namespace.
 				APIGroups:     []string{""},
 				Resources:     []string{"secrets"},
-				Verbs:         []string{verbGet, "watch"},
+				Verbs:         []string{verbGet, verbWatch},
 				ResourceNames: instanceSecretNames(cluster, plan),
 			},
 		}

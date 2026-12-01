@@ -26,6 +26,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -54,6 +55,10 @@ type HTTPControlClient struct {
 	// open for good: thousands of them OOMKilled the operator.
 	transportsMu sync.Mutex
 	transports   map[string]cachedTransport
+
+	// poolerTransport is the plain-HTTP Transport shared by PoolerApplied
+	// calls; guarded by transportsMu.
+	poolerTransport *http.Transport
 }
 
 // cachedTransport is a Transport and the Secret versions it was built from.
@@ -111,6 +116,67 @@ func (c *HTTPControlClient) ListUsers(ctx context.Context, cluster *mysqlv1alpha
 		return nil, err
 	}
 	return &result, nil
+}
+
+// ListPoolerUsers reads GET /pooler/users from the named instance with the
+// operator's identity. The response carries password hashes: callers keep only
+// the skipped list and must never log, store or cache the users.
+func (c *HTTPControlClient) ListPoolerUsers(ctx context.Context, cluster *mysqlv1alpha1.Cluster, instanceName string) (*user.PoolerUsersResponse, error) {
+	var result user.PoolerUsersResponse
+	if err := c.fetch(ctx, cluster, instanceName, "/pooler/users", &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+// poolerAppliedTimeout bounds a pooler pod's /applied call: a slow pod only
+// delays RoutingApplied, so it is reported pending rather than waited on.
+const poolerAppliedTimeout = 2 * time.Second
+
+// poolerAppliedMaxBytes caps the /applied body; it is a hex SHA-256.
+const poolerAppliedMaxBytes = 256
+
+// PoolerApplied returns the routing hash a pooler pod last applied, from the
+// unauthenticated GET http://<podIP>:8081/applied of its health server. The
+// endpoint carries only that hash.
+func (c *HTTPControlClient) PoolerApplied(ctx context.Context, podIP string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, poolerAppliedTimeout)
+	defer cancel()
+	url := "http://" + net.JoinHostPort(podIP, strconv.Itoa(poolerHealthPort)) + "/applied"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return "", err
+	}
+	httpClient := &http.Client{Transport: c.plainTransport(), Timeout: poolerAppliedTimeout}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("pooler /applied returned %s", resp.Status)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, poolerAppliedMaxBytes))
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(body)), nil
+}
+
+// plainTransport returns the shared Transport for pooler health calls, so
+// repeated calls reuse connections instead of leaking one per call.
+func (c *HTTPControlClient) plainTransport() *http.Transport {
+	c.transportsMu.Lock()
+	defer c.transportsMu.Unlock()
+	if c.poolerTransport == nil {
+		c.poolerTransport = &http.Transport{
+			DialContext:     c.dialContext,
+			IdleConnTimeout: controlIdleConnTimeout,
+		}
+	}
+	return c.poolerTransport
 }
 
 // CreateDatabase creates a MySQL schema on the named instance.
