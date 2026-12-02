@@ -41,8 +41,8 @@ const adoptSentinel = ".cnmsql-adopted"
 // clone: its process and socket files, its corruption record, its replay and
 // adoption sentinels, which would skip this restore's own steps, and the
 // cold-snapshot capture record, which would hold replication on its start.
-var adoptLeftovers = []string{"*.pid", "*.sock", "*.sock.lock", corruptionMarker, pitrSentinelFile, adoptSentinel,
-	coldSnapshotFile}
+var adoptLeftovers = []string{"*.pid", "*.sock", "*.sock.lock", corruptionMarker, pitrSentinelFile, pitrStartedFile,
+	adoptSentinel, coldSnapshotFile}
 
 // adoptVolume bootstraps a data directory restored from a VolumeSnapshot
 // (design 045). The copy is already in place, so unlike Restore nothing is
