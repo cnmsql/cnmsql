@@ -100,7 +100,7 @@ func TestPlanRetention(t *testing.T) {
 		}
 	})
 
-	t.Run("binlog GC by anchor horizon and index rewrite", func(t *testing.T) {
+	t.Run("binlog GC by anchor horizon asks the archiver first", func(t *testing.T) {
 		t.Parallel()
 		// b_old expires; b_new retained with start at -2d → horizon -2d.
 		backups := []BackupEntry{
@@ -120,23 +120,26 @@ func TestPlanRetention(t *testing.T) {
 		if len(plan.DeleteBackupPrefixes) != 1 || plan.DeleteBackupPrefixes[0] != "c/b_old/" {
 			t.Fatalf("deleted backups = %v", plan.DeleteBackupPrefixes)
 		}
-		// One binlog deleted = its file, then its manifest.
+		// The index still lists it: the archiver drops it first, and a later
+		// pass deletes it.
+		if len(plan.DeleteBinlogKeys) != 0 {
+			t.Fatalf("deleted binlog keys = %v, want none while the index lists the file", plan.DeleteBinlogKeys)
+		}
+		if want := []string{"binlog.000001"}; !slices.Equal(plan.Request.Binlogs[uuid], want) {
+			t.Fatalf("requested = %v, want %v", plan.Request.Binlogs, want)
+		}
+
+		// Once the index no longer lists it, the file goes: its file, then its
+		// manifest.
+		index.Segments[0].Binlogs = []string{"binlog.000002", "binlog.000003"}
+		plan = PlanRetention(backups, cutoff)
+		plan.ExpireBinlogs([]ArchivedBinlog{expiredBinlog(uuid)}, index)
 		wantKeys := []string{uuid + "/binlog.000001", uuid + "/binlog.000001.json"}
 		if !slices.Equal(plan.DeleteBinlogKeys, wantKeys) {
 			t.Fatalf("deleted binlog keys = %v, want %v", plan.DeleteBinlogKeys, wantKeys)
 		}
-		if plan.NewIndex == nil {
-			t.Fatal("expected rewritten index")
-		}
-		got := plan.NewIndex.Segments[0].Binlogs
-		want := []string{"binlog.000002", "binlog.000003"}
-		if len(got) != len(want) {
-			t.Fatalf("rewritten binlogs = %v, want %v", got, want)
-		}
-		for i := range want {
-			if got[i] != want[i] {
-				t.Fatalf("rewritten binlogs = %v, want %v", got, want)
-			}
+		if !plan.Request.Empty() {
+			t.Fatalf("requested = %v, want nothing once the index dropped it", plan.Request.Binlogs)
 		}
 	})
 
@@ -158,8 +161,8 @@ func TestPlanRetention(t *testing.T) {
 		if len(plan.DeleteBinlogKeys) != 0 {
 			t.Fatalf("deleted binlog keys = %v, want none without an index", plan.DeleteBinlogKeys)
 		}
-		if plan.NewIndex != nil {
-			t.Fatalf("expected no index rewrite, got %+v", plan.NewIndex)
+		if !plan.Request.Empty() {
+			t.Fatalf("requested = %v, want nothing without an index", plan.Request.Binlogs)
 		}
 	})
 
@@ -179,11 +182,11 @@ func TestPlanRetention(t *testing.T) {
 		}
 		plan := PlanRetention(backups, cutoff)
 		plan.ExpireBinlogs([]ArchivedBinlog{expiredBinlog(oldUUID)}, index)
-		if plan.NewIndex == nil || len(plan.NewIndex.Segments) != 1 {
-			t.Fatalf("expected one segment left, got %+v", plan.NewIndex)
+		if !plan.Request.Apply(index) || len(index.Segments) != 1 {
+			t.Fatalf("expected one segment left, got %+v", index.Segments)
 		}
-		if plan.NewIndex.Segments[0].ServerUUID != uuid {
-			t.Fatalf("wrong segment retained: %s", plan.NewIndex.Segments[0].ServerUUID)
+		if index.Segments[0].ServerUUID != uuid {
+			t.Fatalf("wrong segment retained: %s", index.Segments[0].ServerUUID)
 		}
 	})
 }
@@ -232,14 +235,12 @@ func TestApplyExpirySplitsStores(t *testing.T) {
 	logStore := mysqlv1alpha1.S3ObjectStore{Bucket: "binlogs", Path: "archive"}
 	plan := RetentionPlan{
 		DeleteBinlogKeys: []string{"archive/demo/binlogs/u/binlog.000001", "archive/demo/binlogs/u/binlog.000001.json"},
-		NewIndex:         &ArchiveIndex{},
-		DeletedBinlogs:   map[string]map[string]struct{}{"u": {"binlog.000001": {}}},
 	}
 
 	if err := ApplyBackupExpiry(context.Background(), testClient(t, baseSrv.URL), baseStore, plan); err != nil {
 		t.Fatal(err)
 	}
-	if err := ApplyBinlogExpiry(context.Background(), testClient(t, logSrv.URL), logStore, "demo", plan); err != nil {
+	if err := ApplyBinlogExpiry(context.Background(), testClient(t, logSrv.URL), logStore, plan); err != nil {
 		t.Fatal(err)
 	}
 
@@ -250,10 +251,14 @@ func TestApplyExpirySplitsStores(t *testing.T) {
 	for _, want := range []string{
 		"DELETE /binlogs/archive/demo/binlogs/u/binlog.000001",
 		"DELETE /binlogs/archive/demo/binlogs/u/binlog.000001.json",
-		"PUT /binlogs/archive/demo/binlogs/_index.json",
 	} {
 		if !slices.Contains(got, want) {
 			t.Fatalf("binlog store requests %v missing %q", got, want)
+		}
+	}
+	for _, req := range got {
+		if strings.HasSuffix(req, "/"+ArchiveIndexName) {
+			t.Fatalf("retention touched the archive index: %v", got)
 		}
 	}
 }

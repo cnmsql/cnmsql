@@ -25,7 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -34,36 +34,22 @@ import (
 )
 
 // memStore is an in-memory Store for archiver tests. Every write bumps the
-// object's version, which the conditional writes compare against.
-// beforeConditionalPut, when set, runs before a conditional write, so a test
-// can play a concurrent writer between the archiver's read and its write.
+// object's version.
 type memStore struct {
-	objects              map[string][]byte
-	versions             map[string]int
-	beforeConditionalPut func(key string)
+	objects  map[string][]byte
+	versions map[string]int
 }
 
 func newMemStore() *memStore {
 	return &memStore{objects: map[string][]byte{}, versions: map[string]int{}}
 }
 
-func (m *memStore) GetJSONVersion(_ context.Context, bucket, key string, v any) (string, bool, error) {
+func (m *memStore) GetJSONIfExists(_ context.Context, bucket, key string, v any) (bool, error) {
 	data, ok := m.objects[bucket+"/"+key]
 	if !ok {
-		return "", false, nil
+		return false, nil
 	}
-	return strconv.Itoa(m.versions[bucket+"/"+key]), true, json.Unmarshal(data, v)
-}
-
-func (m *memStore) PutJSONIf(ctx context.Context, bucket, key string, v any, etag string) error {
-	if m.beforeConditionalPut != nil {
-		m.beforeConditionalPut(bucket + "/" + key)
-	}
-	_, exists := m.objects[bucket+"/"+key]
-	if (etag == "" && exists) || (etag != "" && etag != strconv.Itoa(m.versions[bucket+"/"+key])) {
-		return objectstore.ErrPreconditionFailed
-	}
-	return m.PutJSON(ctx, bucket, key, v)
+	return true, json.Unmarshal(data, v)
 }
 
 func (m *memStore) Upload(_ context.Context, bucket, key string, r io.Reader, _ int64, _ string) error {
@@ -91,6 +77,32 @@ func (m *memStore) GetJSON(_ context.Context, bucket, key string, v any) error {
 		return errors.New("not found")
 	}
 	return json.Unmarshal(data, v)
+}
+
+// ListObjects lists the keys under prefix; without recursive, the directories
+// directly under it are returned once each, with a trailing slash.
+func (m *memStore) ListObjects(
+	_ context.Context, bucket, prefix string, recursive bool,
+) ([]objectstore.ObjectInfo, error) {
+	seen := map[string]bool{}
+	var out []objectstore.ObjectInfo
+	for full := range m.objects {
+		key, ok := strings.CutPrefix(full, bucket+"/")
+		if !ok || !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		if !recursive {
+			if dir, _, nested := strings.Cut(strings.TrimPrefix(key, prefix), "/"); nested {
+				key = prefix + dir + "/"
+			}
+		}
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, objectstore.ObjectInfo{Key: key})
+		}
+	}
+	slices.SortFunc(out, func(x, y objectstore.ObjectInfo) int { return strings.Compare(x.Key, y.Key) })
+	return out, nil
 }
 
 func (m *memStore) Exists(_ context.Context, bucket, key string) (bool, error) {
@@ -380,14 +392,9 @@ func (c *countingStore) GetJSON(ctx context.Context, bucket, key string, v any) 
 	return c.memStore.GetJSON(ctx, bucket, key, v)
 }
 
-func (c *countingStore) GetJSONVersion(ctx context.Context, bucket, key string, v any) (string, bool, error) {
+func (c *countingStore) GetJSONIfExists(ctx context.Context, bucket, key string, v any) (bool, error) {
 	c.gets++
-	return c.memStore.GetJSONVersion(ctx, bucket, key, v)
-}
-
-func (c *countingStore) PutJSONIf(ctx context.Context, bucket, key string, v any, etag string) error {
-	c.puts++
-	return c.memStore.PutJSONIf(ctx, bucket, key, v, etag)
+	return c.memStore.GetJSONIfExists(ctx, bucket, key, v)
 }
 
 func (c *countingStore) Exists(ctx context.Context, bucket, key string) (bool, error) {

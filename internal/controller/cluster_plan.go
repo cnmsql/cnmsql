@@ -631,12 +631,11 @@ func (r *ClusterReconciler) readRecoveryIndex(
 	if err != nil {
 		return nil
 	}
-	var index objectstore.ArchiveIndex
-	if _, exists, err := osClient.GetJSONVersion(ctx, store.Bucket,
-		objectstore.ArchiveIndexKey(*store, sourceCluster), &index); err != nil || !exists {
+	index, exists, err := objectstore.ReadArchiveIndex(ctx, osClient, *store, sourceCluster)
+	if err != nil || !exists {
 		return nil
 	}
-	return &index
+	return index
 }
 
 // disabledServices indexes the default services the user turned off.

@@ -210,6 +210,8 @@ Continuous archives live under the cluster prefix of the archive store. That is
 <path>/<cluster>/binlogs/<server-uuid>/<binlog-file>.json
 <path>/<cluster>/binlogs/<server-uuid>/_archive_status.json
 <path>/<cluster>/binlogs/_index.json
+<path>/<cluster>/binlogs/_retention.json
+<path>/<cluster>/binlogs/_disowned.json
 ```
 
 The `server_uuid` partition prevents normal filename collisions such as two

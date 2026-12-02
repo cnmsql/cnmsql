@@ -266,10 +266,10 @@ type ClusterReconciler struct {
 	// APIReader bypasses the controller-runtime cache for narrow reads that
 	// should not start informers, such as checking namespace deletion state.
 	APIReader client.Reader
-	// updateArchiveIndex, when set, replaces the object-store write of the
-	// archive index; tests use it.
-	updateArchiveIndex func(context.Context, *mysqlv1alpha1.Cluster,
-		func(*objectstore.ArchiveIndex, bool) (bool, error)) error
+	// updateDisownedRecord, when set, replaces the object-store update of the
+	// archive's dead-branch record; tests use it.
+	updateDisownedRecord func(context.Context, *mysqlv1alpha1.Cluster,
+		func(*objectstore.ArchiveDisowned) (bool, error)) error
 	// OperatorImageName is the image name the operator controller runs as. It is
 	// injected into instance pods as the bootstrap-controller init container so the
 	// operator and instance manager binaries are always the same version.

@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -162,6 +163,12 @@ func (r *ClusterReconciler) reconcileObjectStoreRetention(
 	if err != nil {
 		return err
 	}
+	requestKey := objectstore.RetentionRequestKey(*binlogStore, cluster.Name)
+	var previous objectstore.RetentionRequest
+	if _, err := binlogClient.GetJSONIfExists(ctx, binlogStore.Bucket, requestKey, &previous); err != nil {
+		return err
+	}
+	plan.CarryRequest(previous, archived, index)
 
 	// Base backups and binlogs anchor recovery, so their expiry is applied
 	// before the logical pass below: a failure on the logical side must not
@@ -170,7 +177,7 @@ func (r *ClusterReconciler) reconcileObjectStoreRetention(
 		if err := objectstore.ApplyBackupExpiry(ctx, storeClient, *store, plan); err != nil {
 			return err
 		}
-		if err := objectstore.ApplyBinlogExpiry(ctx, binlogClient, *binlogStore, cluster.Name, plan); err != nil {
+		if err := objectstore.ApplyBinlogExpiry(ctx, binlogClient, *binlogStore, plan); err != nil {
 			return err
 		}
 		// Snapshots expire after the archive: the horizon never depends on an
@@ -187,9 +194,12 @@ func (r *ClusterReconciler) reconcileObjectStoreRetention(
 		r.Recorder.Event(cluster, corev1.EventTypeNormal, "BackupRetention", msg)
 	}
 
-	// An index write that started from a copy older than a retention pass
-	// brings back the entries that pass removed; their files stay deleted.
-	if err := dropDanglingIndexEntries(ctx, binlogClient, *binlogStore, cluster.Name, binlogKeys, index); err != nil {
+	// The primary's archiver is the index's only writer (design 047): ask it
+	// to drop the expired files the index still lists, and the entries whose
+	// files are gone. A later pass deletes the expired files once the index no
+	// longer lists them.
+	if err := requestIndexDrops(ctx, binlogClient, *binlogStore, cluster.Name, binlogKeys, index,
+		previous, &plan.Request); err != nil {
 		return err
 	}
 
@@ -297,14 +307,13 @@ func listArchive(
 	if err != nil {
 		return nil, nil, err
 	}
-	indexKey := objectstore.ArchiveIndexKey(store, clusterName)
-	exists, err := storeClient.Exists(ctx, store.Bucket, indexKey)
-	if err != nil || !exists {
-		return keys, nil, err
-	}
 	index := &objectstore.ArchiveIndex{}
-	if err := storeClient.GetJSON(ctx, store.Bucket, indexKey, index); err != nil {
+	exists, err := storeClient.GetJSONIfExists(ctx, store.Bucket, objectstore.ArchiveIndexKey(store, clusterName), index)
+	if err != nil {
 		return nil, nil, err
+	}
+	if !exists {
+		return keys, nil, nil
 	}
 	return keys, index, nil
 }
@@ -406,22 +415,60 @@ func retentionOwnership(
 	return ""
 }
 
-// dropDanglingIndexEntries removes the archive index entries whose binlogs
-// are gone (see objectstore.DropDanglingIndexEntries). Without an index there
-// is nothing to drop.
-func dropDanglingIndexEntries(
+// requestIndexDrops completes the retention request with the index entries
+// whose files are gone (see objectstore.RequestDanglingIndexEntries) and
+// writes it for the archiver to apply. The request is rebuilt on every pass
+// from the expired files, the previous request and the index, so writing it
+// also withdraws what the archiver already applied. Without an index there is
+// nothing to drop.
+func requestIndexDrops(
 	ctx context.Context, storeClient *objectstore.Client, store mysqlv1alpha1.S3ObjectStore, clusterName string,
 	keys []objectstore.BinlogKeys, index *objectstore.ArchiveIndex,
+	previous objectstore.RetentionRequest, request *objectstore.RetentionRequest,
 ) error {
 	if index == nil {
 		return nil
 	}
-	dropped, err := objectstore.DropDanglingIndexEntries(ctx, storeClient, store, clusterName, keys)
+	dangling, err := objectstore.RequestDanglingIndexEntries(ctx, storeClient, store, clusterName, keys, index, request)
 	if err != nil {
 		return err
 	}
-	if dropped > 0 {
-		logf.FromContext(ctx).Info("Dropped archive index entries whose binlogs are gone", "entries", dropped)
+	for _, names := range request.Binlogs {
+		slices.Sort(names)
+	}
+	// Writing an unchanged request each hour would cost a PUT for nothing.
+	if !sameRequest(previous, *request) {
+		request.RequestedAt = time.Now().UTC()
+		err := storeClient.PutJSON(ctx, store.Bucket, objectstore.RetentionRequestKey(store, clusterName), request)
+		if err != nil {
+			return err
+		}
+	}
+	if !request.Empty() {
+		logf.FromContext(ctx).Info("Asked the archiver to drop archive index entries",
+			"entries", requestedEntries(*request), "dangling", dangling)
 	}
 	return nil
+}
+
+// sameRequest reports whether two retention requests name the same files.
+func sameRequest(a, b objectstore.RetentionRequest) bool {
+	if requestedEntries(a) != requestedEntries(b) {
+		return false
+	}
+	for uuid, names := range a.Binlogs {
+		if !slices.Equal(names, b.Binlogs[uuid]) {
+			return false
+		}
+	}
+	return true
+}
+
+// requestedEntries counts the files a retention request names.
+func requestedEntries(request objectstore.RetentionRequest) int {
+	n := 0
+	for _, names := range request.Binlogs {
+		n += len(names)
+	}
+	return n
 }

@@ -69,9 +69,12 @@ func TestJudgeBackupsMarksADeadBranchBackup(t *testing.T) {
 			WithStatusSubresource(&mysqlv1alpha1.Backup{}).
 			WithObjects(cluster, dead, alive, tooNew).Build(),
 		Scheme: scheme,
-		updateArchiveIndex: func(_ context.Context, _ *mysqlv1alpha1.Cluster,
-			mutate func(*objectstore.ArchiveIndex, bool) (bool, error)) error {
-			_, err := mutate(index, true)
+		updateDisownedRecord: func(_ context.Context, _ *mysqlv1alpha1.Cluster,
+			fold func(*objectstore.ArchiveDisowned) (bool, error)) error {
+			if index.Disowned == nil {
+				index.Disowned = &objectstore.ArchiveDisowned{}
+			}
+			_, err := fold(index.Disowned)
 			return err
 		},
 	}
