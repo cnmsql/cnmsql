@@ -403,7 +403,7 @@ func removeString(ss []string, s string) []string {
 // clusters. It triggers either when the Cluster carries the force-quorum-recovery
 // annotation (an operator opting in to force_members recovery from a partial
 // quorum loss) or automatically on a total outage (the FullOutage phase), where
-// the last-seen primary is authoritative and no human needs to pick a survivor.
+// every member's GTID is compared and no human needs to pick a survivor.
 // It only acts when quorum is provably lost. The operator
 // computes a safe survivor via ComputeForceQuorumRecovery, stamps the survivor
 // Pod with the force_members addresses so its in-Pod reconciler executes
@@ -428,7 +428,7 @@ func (r *ClusterReconciler) handleQuorumRecovery(
 	// Two ways in: an operator opts in to force_members recovery from a partial
 	// quorum loss via the annotation, or a total outage (FullOutage) recovers
 	// automatically — there no human is needed to pick a survivor because the
-	// last-seen primary is authoritative.
+	// member whose GTID set dominates every other member's is provably safe.
 	annotated := latestCluster.Annotations[forceQuorumRecoveryAnnotation] == "yes"
 	autoFullOutage := observed.Phase == topology.PhaseFullOutage
 	if !annotated && !autoFullOutage {
@@ -460,6 +460,15 @@ func (r *ClusterReconciler) handleQuorumRecovery(
 
 	recovery := r.topologyReconciler(latestCluster).ComputeForceQuorumRecovery(latestCluster, observed.GTIDByInstance)
 	if recovery == nil {
+		// A total outage is recovered from the member whose GTID set dominates
+		// all the others, so nothing can be decided until every member is back up
+		// and has reported. That wait is the normal course of the recovery, not a
+		// refusal: provisioning (handled=false) is bringing the members up.
+		if reported := len(observed.GTIDByInstance); autoFullOutage && reported < latestCluster.Spec.Instances {
+			logf.FromContext(ctx).Info("Waiting for every member to report its GTID before re-bootstrapping the group",
+				"reported", reported, "instances", latestCluster.Spec.Instances)
+			return ctrl.Result{RequeueAfter: provisioningRequeue}, nil, false
+		}
 		logf.FromContext(ctx).Info("Cannot compute safe quorum recovery survivor; cluster stays Blocked")
 		r.Recorder.Event(latestCluster, corev1.EventTypeWarning, "QuorumRecoveryUnsafe",
 			"No safe survivor set could be proven for quorum recovery")
@@ -470,9 +479,9 @@ func (r *ClusterReconciler) handleQuorumRecovery(
 	survivorKey := types.NamespacedName{Namespace: latestCluster.Namespace, Name: recovery.Survivor}
 	if err := r.Get(ctx, survivorKey, survivorPod); err != nil {
 		if apierrors.IsNotFound(err) {
-			// The survivor Pod is not up yet. On a full outage this is expected:
-			// provisioning brings the last-seen primary up first (handled=false lets
-			// reconcileInstances run), and we arm the re-bootstrap once it is running.
+			// The survivor Pod went away after it reported its GTID. Let provisioning
+			// bring it back (handled=false lets reconcileInstances run) and arm the
+			// re-bootstrap once it is running.
 			logf.FromContext(ctx).Info("Survivor Pod not found yet; waiting for it to come up before recovery", "survivor", recovery.Survivor)
 			return ctrl.Result{RequeueAfter: provisioningRequeue}, nil, false
 		}

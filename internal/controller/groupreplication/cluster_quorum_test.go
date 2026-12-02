@@ -200,7 +200,7 @@ func TestSelectRebootstrapSurvivor(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, ok := selectRebootstrapSurvivor(tt.gtids, tt.configured)
+			got, ok := selectRebootstrapSurvivor(tt.gtids, tt.configured, "")
 			if ok != tt.wantOK {
 				t.Fatalf("ok = %v, want %v", ok, tt.wantOK)
 			}
@@ -241,34 +241,68 @@ func TestComputeForceQuorumRecoveryRebootstrapsOnTotalOutage(t *testing.T) {
 	}
 }
 
-// On a total outage the last-seen primary is authoritative (single-primary GR),
-// so recovery re-bootstraps from it directly without waiting to compare every
-// member's GTID. This is what lets the operator bring only the primary up first.
-func TestComputeForceQuorumRecoveryRebootstrapsFromLastSeenPrimary(t *testing.T) {
-	r := &Reconciler{}
+// totalOutageCluster is a three-member cluster whose group view is gone and whose
+// last-seen primary is the given instance.
+func totalOutageCluster(lastPrimary string) *mysqlv1alpha1.Cluster {
 	cluster := &mysqlv1alpha1.Cluster{}
 	cluster.Name = clusterName
 	cluster.Namespace = namespaceName
 	cluster.Spec.Instances = 3
-	cluster.Status.CurrentPrimary = "demo-2"
+	cluster.Status.CurrentPrimary = lastPrimary
 	cluster.Status.GroupReplication = &mysqlv1alpha1.GroupReplicationStatus{
 		Bootstrapped: true,
 		HasQuorum:    false,
 		Members:      nil, // no ONLINE view survived
 	}
+	return cluster
+}
 
-	// Only the primary's GTID is known: with no recorded primary this would be
-	// rejected (a member could hold transactions the survivor lacks), but the
-	// last-seen primary is trusted.
-	recovery := r.ComputeForceQuorumRecovery(cluster, map[string]string{"demo-2": gtidShort})
+// The last-seen primary is not authoritative after a total outage: a primary
+// killed between the group delivering a transaction and its own local commit
+// comes back behind a secondary that applied it. Re-bootstrapping from that
+// primary leaves the secondary with a transaction the new group lacks, so it can
+// never rejoin. The survivor must be the member whose GTID set dominates.
+func TestComputeForceQuorumRecoveryIgnoresLastSeenPrimaryThatIsBehind(t *testing.T) {
+	r := &Reconciler{}
+	cluster := totalOutageCluster("demo-2")
+
+	gtids := map[string]string{"demo-1": gtidLong, "demo-2": gtidShort, "demo-3": gtidShort}
+	recovery := r.ComputeForceQuorumRecovery(cluster, gtids)
 	if recovery == nil {
-		t.Fatal("expected a re-bootstrap recovery plan from the last-seen primary, got nil")
+		t.Fatal("expected a re-bootstrap recovery plan, got nil")
 	}
 	if recovery.Action != topology.QuorumRecoveryRebootstrap {
 		t.Fatalf("action = %q, want %q", recovery.Action, topology.QuorumRecoveryRebootstrap)
 	}
+	if recovery.Survivor != "demo-1" {
+		t.Fatalf("survivor = %q, want demo-1 (the most-advanced member, not the last-seen primary)", recovery.Survivor)
+	}
+}
+
+// Knowing only the last-seen primary's GTID proves nothing about the members
+// that have not reported yet, so recovery waits for all of them.
+func TestComputeForceQuorumRecoveryWaitsForEveryMemberDespiteLastSeenPrimary(t *testing.T) {
+	r := &Reconciler{}
+	cluster := totalOutageCluster("demo-2")
+
+	if got := r.ComputeForceQuorumRecovery(cluster, map[string]string{"demo-2": gtidLong}); got != nil {
+		t.Fatalf("expected nil recovery until every member reported its GTID, got %+v", got)
+	}
+}
+
+// When several members hold the same, dominating GTID set, the last-seen primary
+// is preferred so the primary stays where it was before the outage.
+func TestComputeForceQuorumRecoveryPrefersLastSeenPrimaryAmongEquals(t *testing.T) {
+	r := &Reconciler{}
+	cluster := totalOutageCluster("demo-2")
+
+	gtids := map[string]string{"demo-1": gtidLong, "demo-2": gtidLong, "demo-3": gtidShort}
+	recovery := r.ComputeForceQuorumRecovery(cluster, gtids)
+	if recovery == nil {
+		t.Fatal("expected a re-bootstrap recovery plan, got nil")
+	}
 	if recovery.Survivor != "demo-2" {
-		t.Fatalf("survivor = %q, want demo-2 (the last-seen primary)", recovery.Survivor)
+		t.Fatalf("survivor = %q, want demo-2 (the last-seen primary, tied for most advanced)", recovery.Survivor)
 	}
 }
 

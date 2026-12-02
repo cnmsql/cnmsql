@@ -392,6 +392,11 @@ The recovery path branches on whether any ONLINE survivor remains:
   every configured instance must be reachable with a known `gtid_executed`, and
   the survivor's set must dominate all of them. If any instance is unreachable
   (it might hold transactions the survivor lacks), the cluster stays Blocked.
+  The operator therefore restarts every member before it re-forms the group.
+  The last-seen primary is not assumed to be the most advanced member: a primary
+  killed while committing can come back one transaction behind a secondary, and
+  a group re-formed from it could never take that secondary back. It only wins
+  when several members hold the same dominating set.
 
 Recovery is triggered through the `force-quorum-recovery` annotation or the
 `kubectl cnmsql group recover` command:
