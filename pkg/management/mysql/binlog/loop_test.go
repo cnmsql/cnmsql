@@ -331,3 +331,71 @@ func TestFileBeforeAndPendingAfter(t *testing.T) {
 		t.Fatalf("pendingAfter frontier-at-last = %d, want 0", got)
 	}
 }
+
+// A forced rotation can open a file that a large transaction fills before the
+// loop lists it again. The size recorded then belongs to that file: once the
+// server rotates to a new one, the next interval must still force a rotation,
+// however small the new file is next to it.
+func TestLoopKeepsForcingRotationAfterALargeActiveLog(t *testing.T) {
+	t.Parallel()
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	dir := t.TempDir()
+	for _, name := range []string{"binlog.000001", "binlog.000002", "binlog.000003", "binlog.000004"} {
+		writeBinlog(t, dir, name, name)
+	}
+	arch := newTestArchiver(t, newMemStore(), dir, staticScan(map[string]string{
+		"binlog.000001": testUUID + ":1-3",
+		"binlog.000002": testUUID + ":4-6",
+		"binlog.000003": testUUID + ":7-9",
+	}))
+	loop := NewLoop(LoopOptions{
+		Reader: NewReader(db), Archiver: arch, Logger: logr.Discard(), FlushInterval: time.Nanosecond,
+	})
+	logsRows := func(pairs ...string) *sqlmock.Rows {
+		rows := sqlmock.NewRows([]string{"Log_name", "File_size"})
+		for i := 0; i < len(pairs); i += 2 {
+			rows.AddRow(pairs[i], pairs[i+1])
+		}
+		return rows
+	}
+	writable := func() {
+		mock.ExpectQuery("super_read_only").WillReturnRows(sqlmock.NewRows([]string{"v"}).AddRow("0"))
+	}
+
+	var lastFlush time.Time
+	var lastSize int64
+	// First pass: baseline.
+	writable()
+	mock.ExpectQuery("SHOW BINARY LOGS").WillReturnRows(logsRows("binlog.000001", "100"))
+	loop.tick(context.Background(), &lastFlush, &lastSize)
+
+	// Second pass: the forced rotation opens binlog.000002, and a 38 MB
+	// transaction lands in it before the re-list.
+	writable()
+	mock.ExpectQuery("SHOW BINARY LOGS").WillReturnRows(logsRows("binlog.000001", "100"))
+	mock.ExpectExec("FLUSH").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery("SHOW BINARY LOGS").WillReturnRows(
+		logsRows("binlog.000001", "100", "binlog.000002", "38266540"))
+	loop.tick(context.Background(), &lastFlush, &lastSize)
+
+	// Third pass: the server rotated on max_binlog_size. The new active file is
+	// far smaller than the recorded size, and holds data that must be rotated out.
+	writable()
+	mock.ExpectQuery("SHOW BINARY LOGS").WillReturnRows(
+		logsRows("binlog.000001", "100", "binlog.000002", "38266540", "binlog.000003", "5000"))
+	mock.ExpectExec("FLUSH").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery("SHOW BINARY LOGS").WillReturnRows(
+		logsRows("binlog.000001", "100", "binlog.000002", "38266540", "binlog.000003", "5200", "binlog.000004", "157"))
+	loop.tick(context.Background(), &lastFlush, &lastSize)
+
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("no rotation was forced on the new active log: %v", err)
+	}
+	if got := loop.State().LastArchivedBinlog; got != "binlog.000003" {
+		t.Fatalf("frontier = %q, want binlog.000003", got)
+	}
+}
