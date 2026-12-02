@@ -45,7 +45,8 @@ flavor say so in their heading.
 ## Object store layout
 
 Everything for one source cluster lives under its cluster prefix. Archiving
-writes four kinds of object; the base backup writes two more.
+writes four kinds of object, the operator two more next to the index, and the
+base backup two more.
 
 ```text
 <path>/<cluster>/
@@ -53,6 +54,8 @@ writes four kinds of object; the base backup writes two more.
 ├── metadata.json                   # base backup manifest (recovery anchor)
 └── binlogs/
     ├── _index.json                 # cluster-level timeline (discovery + order)
+    ├── _retention.json             # entries retention asks the primary to drop
+    ├── _disowned.json              # transactions of dead-branch base backups
     └── <server-uuid>/
         ├── _archive_status.json    # this segment's archive frontier
         ├── binlog.000004           # raw binlog bytes
@@ -207,23 +210,32 @@ flowchart LR
 - **Purge is archive-gated.** The optional purge gate only lets MySQL recycle logs
   already shipped, so unarchived logs are not lost unless an operator bypasses the
   guard.
-- **The index self-repairs.** Each file's status is written before the index.
-  A failed index write (a crash, an exhausted compare-and-swap, a store error)
-  leaves the file archived but unindexed; the archiver remembers which of its
-  files the index lists, re-reads the index after any failed write and on start,
-  and folds back every archived file it finds missing.
-- **A stale index write is undone.** Every index write is a read-modify-write of
-  one object. On a store that neither enforces conditional writes nor
-  guarantees read-after-update consistency (OpenStack Swift behind an S3 API),
-  a write can start from an older copy and drop the files added since, with no
-  error anywhere. Every index write, and the check after each archive pass,
-  therefore re-adds the files the archiver knows belong in its segment and the
-  copy it read lacks, in sequence order. A file older than everything the
-  segment still lists, or whose manifest is gone, was expired by retention and
-  is forgotten instead. The same stale write can bring back entries retention
-  removed, whose files stay deleted: every retention pass drops the entries
-  whose manifest is gone, checking each one directly, since a file archived
-  after the pass listed the archive is in the index and not in the listing.
+- **One writer for the index.** Only the writable primary writes
+  `_index.json`. It loads the index once per writable stretch (start,
+  promotion) and from then on writes from its own copy, never from a re-read,
+  so a store that neither enforces conditional writes nor guarantees
+  read-after-update consistency (OpenStack Swift behind an S3 API) cannot make
+  it drop an entry. A failed write leaves its copy as it was, and the next
+  pass writes the same change. Before each write it reads the stored index's
+  `generation` only: a newer one means a newer primary owns the index, and
+  this one stops writing it.
+- **The index catches up on load.** Each file's status is written before the
+  index. The copy a primary loads may be older than the last writes. It lists
+  the segment directories under `binlogs/` (one delimiter listing), reads each
+  segment's `_archive_status.json`, and folds in every file between the last
+  one the index lists and the status's last one whose manifest is there. A
+  segment the copy lacks entirely, its own or a former primary's, is rebuilt
+  from its manifests; one whose files retention all deleted has none and stays
+  out. It does the same every five minutes, which is how files a former
+  MariaDB primary drains (it never writes the index) reach it.
+- **Others ask, the primary writes.** Retention and the dead-branch judge run
+  in the operator. They write `_retention.json` (the entries to drop) and
+  `_disowned.json` (the transactions of dead-branch base backups), which the
+  primary reads at most every five minutes and applies on its next write.
+  Retention deletes an expired file only once the index no longer lists it,
+  and asks for index entries whose manifest is gone to be dropped too.
+  Recovery merges `_disowned.json` into the index it reads, since no primary
+  may be running to do it.
 - **Archived through.** Once every rotated log is shipped, everything committed
   before the archiver's last forced rotation is archived, and while the active
   log has not grown since, everything committed at all. The primary stamps that

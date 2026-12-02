@@ -119,12 +119,18 @@ func (o *RestoreOptions) replayBinlogs(ctx context.Context, bt engine.BackupTool
 	}
 	log.Info("Read base backup anchor GTID", "anchorGTID", anchor.GTIDSet, "anchorServer", anchorServer)
 
-	// Load the cluster-level archive index: the ordered timeline of UUID segments.
+	// Load the cluster-level archive index: the ordered timeline of UUID
+	// segments, with the dead-branch record its archiver may not have merged
+	// yet (design 047).
 	indexKey := objectstore.ArchiveIndexKey(o.ObjectStore, o.SourceCluster)
-	var index objectstore.ArchiveIndex
-	if err := o.binlogClient().GetJSON(ctx, o.ObjectStore.Bucket, indexKey, &index); err != nil {
-		return fmt.Errorf("pitr: reading archive index %q: %w", indexKey, err)
+	read, exists, err := objectstore.ReadArchiveIndex(ctx, o.binlogClient(), o.ObjectStore, o.SourceCluster)
+	if err != nil {
+		return fmt.Errorf("pitr: %w", err)
 	}
+	if !exists {
+		return fmt.Errorf("pitr: archive index %q not found", indexKey)
+	}
+	index := *read
 
 	var plan binlog.ReplayPlan
 	if eng.Flavor() == engine.FlavorMariaDB {

@@ -268,7 +268,7 @@ func (l *Loop) tick(ctx context.Context, lastFlush *time.Time, lastFlushSize *in
 		l.flushedAt, l.flushedActive, l.stampedThrough = time.Time{}, "", time.Time{}
 		// Reset the flush schedule so a freshly-promoted primary flushes promptly.
 		*lastFlush = time.Time{}
-		l.archiver.ForgetCoverage()
+		l.archiver.ForgetIndex()
 		if l.mariadb {
 			l.drain(ctx)
 		}
@@ -314,6 +314,11 @@ func (l *Loop) tick(ctx context.Context, lastFlush *time.Time, lastFlushSize *in
 		// Just promoted: the Cluster view catches up within a reconcile, and
 		// until then the index writes could not be fenced.
 		l.logger.V(1).Info("Waiting for status.currentPrimary to name this instance before archiving")
+		return
+	}
+	if errors.Is(err, ErrSuperseded) {
+		// Demoted while finishing a pass: the newer primary writes the index.
+		l.logger.Info("Archive index was written by a newer primary; leaving it to that primary")
 		return
 	}
 	if err != nil {

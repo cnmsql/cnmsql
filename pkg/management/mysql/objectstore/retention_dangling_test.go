@@ -24,9 +24,8 @@ import (
 	mysqlv1alpha1 "github.com/cnmsql/cnmsql/api/v1alpha1"
 )
 
-// danglingFake is the archive index plus the set of manifest keys that exist.
+// danglingFake is the set of manifest keys that exist.
 type danglingFake struct {
-	memVersioned
 	manifests map[string]bool
 }
 
@@ -36,16 +35,13 @@ func (d *danglingFake) Exists(_ context.Context, _, key string) (bool, error) {
 
 func danglingFixture(
 	t *testing.T, listed []string, existing ...string,
-) (*danglingFake, mysqlv1alpha1.S3ObjectStore, []BinlogKeys) {
+) (*danglingFake, mysqlv1alpha1.S3ObjectStore, *ArchiveIndex, []BinlogKeys) {
 	t.Helper()
 	store := mysqlv1alpha1.S3ObjectStore{Bucket: "backups", Path: "cnmsql"}
 	fake := &danglingFake{manifests: map[string]bool{}}
-	idx := ArchiveIndex{ClusterName: "demo", Segments: []ArchiveSegment{{
+	idx := &ArchiveIndex{ClusterName: "demo", Segments: []ArchiveSegment{{
 		ServerUUID: "uuid-a", Binlogs: listed, GTIDSet: "uuid-a:1-50",
 	}}}
-	if err := fake.PutJSONIf(context.Background(), "", "", &idx, ""); err != nil {
-		t.Fatal(err)
-	}
 	entries := make([]BinlogKeys, 0, len(existing))
 	for _, name := range existing {
 		keys, err := BuildBinlogKeys(store, "demo", "uuid-a", name)
@@ -55,63 +51,41 @@ func danglingFixture(
 		fake.manifests[keys.ManifestKey] = true
 		entries = append(entries, keys)
 	}
-	return fake, store, entries
+	return fake, store, idx, entries
 }
 
-func danglingIndex(t *testing.T, fake *danglingFake) ArchiveIndex {
-	t.Helper()
-	var idx ArchiveIndex
-	if _, _, err := fake.GetJSONVersion(context.Background(), "", "", &idx); err != nil {
-		t.Fatal(err)
-	}
-	return idx
-}
-
-// An index write that started from a copy older than a retention pass brings
-// back the entries that pass removed. Their files are gone, so a recovery
-// that planned them would fail on the download: the next pass drops them.
-func TestDropDanglingIndexEntriesRemovesEntriesWhoseFilesAreGone(t *testing.T) {
+// An index loaded from a copy older than a retention request lists files that
+// are gone. A recovery that planned them would fail on the download, so
+// retention asks the archiver to drop them.
+func TestRequestDanglingIndexEntriesNamesEntriesWhoseFilesAreGone(t *testing.T) {
 	t.Parallel()
-	fake, store, entries := danglingFixture(t,
+	fake, store, idx, entries := danglingFixture(t,
 		[]string{"binlog.000001", "binlog.000002", "binlog.000003"}, "binlog.000003")
-	dropped, err := DropDanglingIndexEntries(context.Background(), fake, store, "demo", entries)
+	var request RetentionRequest
+	n, err := RequestDanglingIndexEntries(context.Background(), fake, store, "demo", entries, idx, &request)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if dropped != 2 {
-		t.Errorf("dropped = %d, want 2", dropped)
+	if n != 2 {
+		t.Errorf("requested = %d, want 2", n)
 	}
-	seg := danglingIndex(t, fake).Segments[0]
-	if !slices.Equal(seg.Binlogs, []string{"binlog.000003"}) {
-		t.Errorf("index binlogs = %v, want only binlog.000003", seg.Binlogs)
+	if want := []string{"binlog.000001", "binlog.000002"}; !slices.Equal(request.Binlogs["uuid-a"], want) {
+		t.Errorf("request = %v, want %v", request.Binlogs, want)
 	}
 }
 
 // A file archived after the manifests were listed is in the index and not in
 // the listing. Its manifest exists, so it stays.
-func TestDropDanglingIndexEntriesKeepsAFileArchivedSinceTheListing(t *testing.T) {
+func TestRequestDanglingIndexEntriesKeepsAFileArchivedSinceTheListing(t *testing.T) {
 	t.Parallel()
-	fake, store, entries := danglingFixture(t,
+	fake, store, idx, entries := danglingFixture(t,
 		[]string{"binlog.000001", "binlog.000002"}, "binlog.000001", "binlog.000002")
-	dropped, err := DropDanglingIndexEntries(context.Background(), fake, store, "demo", entries[:1])
+	var request RetentionRequest
+	n, err := RequestDanglingIndexEntries(context.Background(), fake, store, "demo", entries[:1], idx, &request)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if dropped != 0 || len(danglingIndex(t, fake).Segments[0].Binlogs) != 2 {
-		t.Errorf("dropped = %d, index = %v: a file with a manifest was dropped",
-			dropped, danglingIndex(t, fake).Segments[0].Binlogs)
-	}
-}
-
-// With nothing dangling the index is not written.
-func TestDropDanglingIndexEntriesLeavesACleanIndexAlone(t *testing.T) {
-	t.Parallel()
-	fake, store, entries := danglingFixture(t, []string{"binlog.000001"}, "binlog.000001")
-	before := fake.puts
-	if _, err := DropDanglingIndexEntries(context.Background(), fake, store, "demo", entries); err != nil {
-		t.Fatal(err)
-	}
-	if fake.puts != before {
-		t.Errorf("index written %d time(s) with nothing dangling", fake.puts-before)
+	if n != 0 || !request.Empty() {
+		t.Errorf("requested %d: %v, a file with a manifest was named", n, request.Binlogs)
 	}
 }

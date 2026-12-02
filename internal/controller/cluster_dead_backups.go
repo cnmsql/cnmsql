@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -84,7 +83,7 @@ func judgeAnchor(anchor, primaryGTID string, timeline engine.MariaDBTimeline, ma
 }
 
 // judgeBackups marks the cluster's completed physical Backups whose anchor the
-// surviving timeline disowned, and records what they hold in the archive
+// surviving timeline disowned, and records what they hold next to the archive
 // index, where recovery from raw S3 sees it too. A backup taken on a dead
 // branch cannot recover a time or the latest point: replay cannot remove what
 // the backup already holds.
@@ -137,9 +136,12 @@ func (r *ClusterReconciler) judgeBackups(ctx context.Context, cluster *mysqlv1al
 		}
 	}
 	if len(newlyDead) > 0 {
+		// Every dead Backup, not only the new ones: the record is rebuilt from
+		// them, so a stale copy read before the write loses nothing a Backup
+		// still holds.
 		var merged deadBranch
 		var sets []string
-		for _, v := range newlyDead {
+		for _, v := range verdicts {
 			sets = append(sets, v.dead.gtidSet)
 			merged.ranges = append(merged.ranges, v.dead.ranges...)
 		}
@@ -152,7 +154,7 @@ func (r *ClusterReconciler) judgeBackups(ctx context.Context, cluster *mysqlv1al
 		if err := r.recordDisowned(ctx, cluster, merged); err != nil {
 			// The Backups are marked only once the archive knows, so the next pass
 			// retries both.
-			log.Error(err, "Could not record dead-branch backups in the archive index")
+			log.Error(err, "Could not record dead-branch backups in the archive")
 			return
 		}
 	}
@@ -166,53 +168,32 @@ func writableStatus(status *webserver.Status) bool {
 	return status != nil && status.Role == webserver.RolePrimary && !status.ReadOnly && !status.SuperReadOnly
 }
 
-// recordDisowned folds a dead branch into the archive index's disowned record.
-// An archive with no index yet has nothing to recover from and is left alone.
+// recordDisowned folds a dead branch into the archive's dead-branch record
+// (objectstore.DisownedRecordKey). The primary's archiver is the index's only
+// writer (design 047): it merges the record into the index's Disowned set,
+// and readers that judge recovery points merge it themselves meanwhile.
 func (r *ClusterReconciler) recordDisowned(ctx context.Context, cluster *mysqlv1alpha1.Cluster, dead deadBranch) error {
-	if r.updateArchiveIndex != nil {
-		return r.updateArchiveIndex(ctx, cluster, func(idx *objectstore.ArchiveIndex, exists bool) (bool, error) {
-			return foldDeadBranch(idx, exists, dead)
-		})
+	fold := func(record *objectstore.ArchiveDisowned) (bool, error) {
+		return objectstore.MergeDisowned(record, &objectstore.ArchiveDisowned{GTIDSet: dead.gtidSet, Ranges: dead.ranges})
+	}
+	if r.updateDisownedRecord != nil {
+		return r.updateDisownedRecord(ctx, cluster, fold)
 	}
 	store := cluster.BinlogObjectStore()
 	osClient, err := r.objectStoreClient(ctx, cluster.Namespace, store)
 	if err != nil {
 		return err
 	}
-	return objectstore.UpdateArchiveIndex(ctx, osClient, store.Bucket, objectstore.ArchiveIndexKey(*store, cluster.Name),
-		func(idx *objectstore.ArchiveIndex, exists bool) (bool, error) {
-			return foldDeadBranch(idx, exists, dead)
-		})
-}
-
-// foldDeadBranch adds a dead branch to an index's disowned record.
-func foldDeadBranch(idx *objectstore.ArchiveIndex, exists bool, dead deadBranch) (bool, error) {
-	if !exists {
-		return false, nil
+	key := objectstore.DisownedRecordKey(*store, cluster.Name)
+	var record objectstore.ArchiveDisowned
+	if _, err := osClient.GetJSONIfExists(ctx, store.Bucket, key, &record); err != nil {
+		return err
 	}
-	if idx.Disowned == nil {
-		idx.Disowned = &objectstore.ArchiveDisowned{}
+	changed, err := fold(&record)
+	if err != nil || !changed {
+		return err
 	}
-	changed := false
-	if dead.gtidSet != "" {
-		union, err := replication.UnionGTIDStrings(idx.Disowned.GTIDSet, dead.gtidSet)
-		if err != nil {
-			return false, err
-		}
-		if contains, err := replication.GTIDContains(idx.Disowned.GTIDSet, dead.gtidSet); err != nil || !contains {
-			changed = true
-		}
-		idx.Disowned.GTIDSet = union
-	}
-	for _, rng := range dead.ranges {
-		if idx.Disowned.AddRange(rng) {
-			changed = true
-		}
-	}
-	if changed {
-		idx.UpdatedAt = time.Now().UTC()
-	}
-	return changed, nil
+	return osClient.PutJSON(ctx, store.Bucket, key, &record)
 }
 
 // setDeadBranchCondition records a Backup's verdict, warning on the Cluster

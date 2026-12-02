@@ -199,8 +199,12 @@ or volume snapshots, and an established primary. Each pass:
    deletable set is `{expired} \ {newest}`.
 3. **Expires uncoverable binlog segments.** The PITR horizon is the oldest
    *retained* base backup's start time. Binlog segments whose last event predates
-   that horizon can no longer be replayed onto any retained base, so they are
-   deleted and `_index.json` is rewritten to match. A binlog only expires behind
+   that horizon can no longer be replayed onto any retained base. Only the
+   writable primary writes `_index.json`, so retention first asks it to drop
+   them (`binlogs/_retention.json`) and deletes them on a later pass, once the
+   index no longer lists them: the index never names a deleted file. With no
+   writable primary running, nothing applies the request and no binlog is
+   deleted. A binlog only expires behind
    an expired base backup, so a pass lists the archive but reads per-file
    manifests only when step 1 expired something; the usual pass that expires
    nothing reads the index and nothing else from the archive. A pass that does
@@ -218,8 +222,8 @@ or volume snapshots, and an established primary. Each pass:
    runs this step.
 
 With a separate archive store, base and logical backups expire in
-`spec.backup.objectStore` and binlog segments and the index in the archive
-store; the horizon still comes from the retained base backups.
+`spec.backup.objectStore` and binlog segments in the archive store; the
+horizon still comes from the retained base backups.
 
 Binlog GC is conservative: a segment with an unknown (zero) last-event time is
 kept rather than risk shortening the PITR window. The index is rewritten **last**,

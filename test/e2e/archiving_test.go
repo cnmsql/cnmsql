@@ -144,21 +144,8 @@ func archivingVersionSpecs(version string) {
 		It("degrades then recovers across an object-store outage", func() {
 			primary := clusterPrimary(cluster)
 
-			By("scaling the object store down to simulate an outage")
-			_, err := kubectl("scale", "deployment/"+objectStoreName, "-n", currentObjectStoreNamespace, "--replicas=0")
-			Expect(err).NotTo(HaveOccurred(), "Failed to scale the object store down")
-			DeferCleanup(func() {
-				_, _ = kubectl("scale", "deployment/"+objectStoreName, "-n", currentObjectStoreNamespace, "--replicas=1")
-				_, _ = kubectl("wait", "deployment/"+objectStoreName, "-n", currentObjectStoreNamespace,
-					"--for=condition=Available", "--timeout=3m")
-			})
-			By("waiting for the object store to have no available replicas")
-			Eventually(func(g Gomega) {
-				ready, err := kubectl("get", "deployment/"+objectStoreName, "-n", currentObjectStoreNamespace,
-					"-o", "jsonpath={.status.availableReplicas}")
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(ready).To(BeEmpty(), "The object store still has available replicas")
-			}, e2eTimeout(2*time.Minute), 3*time.Second).Should(Succeed())
+			objectStoreDown()
+			DeferCleanup(objectStoreUp)
 
 			By("writing and rotating so rotated files pile up un-shippable")
 			for i := 20; i < 26; i++ {
@@ -180,23 +167,7 @@ func archivingVersionSpecs(version string) {
 				g.Expect(reason).NotTo(BeEmpty(), "no archiving failure was recorded")
 			}, e2eTimeout(5*time.Minute), 5*time.Second).Should(Succeed())
 
-			By("restoring the object store and waiting for it to come back")
-			_, err = kubectl("scale", "deployment/"+objectStoreName, "-n", currentObjectStoreNamespace, "--replicas=1")
-			Expect(err).NotTo(HaveOccurred(), "Failed to scale the object store back up")
-			_, err = kubectl("wait", "deployment/"+objectStoreName, "-n", currentObjectStoreNamespace,
-				"--for=condition=Available", "--timeout=3m")
-			Expect(err).NotTo(HaveOccurred(), "The object store did not come back")
-
-			By("recreating the bucket in case it was lost when the pod was rescheduled")
-			// The Deployment reports Available as soon as the S3 port answers its
-			// health check, which can be a moment before the store will serve a
-			// bucket write. mkdir is idempotent, so poll rather than fail the spec
-			// on that window.
-			Eventually(func() error {
-				_, err := rcloneExec("mkdir", s3Remote+":"+objectStoreBucket)
-				return err
-			}, e2eTimeout(2*time.Minute), 3*time.Second).Should(Succeed(),
-				"Failed to recreate the bucket")
+			objectStoreUp()
 
 			By("verifying the backlog drains and the archive catches up gaplessly")
 			executed := flushBinaryLogs(cluster, primary, password)

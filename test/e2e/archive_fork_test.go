@@ -22,13 +22,15 @@ import (
 
 // forkSuite is the per-spec setup every fork spec shares: its own namespace,
 // object store and archiving source cluster, and a base backup at genesis.
+// privateStore gives the spec a store of its own, which it may take down.
 type forkSuite struct {
-	f          forkFlavor
-	cluster    string
-	instances  int
-	rpoSeconds int
-	backup     string
-	password   string
+	f            forkFlavor
+	cluster      string
+	instances    int
+	rpoSeconds   int
+	privateStore bool
+	backup       string
+	password     string
 }
 
 func (s *forkSuite) setUp() {
@@ -37,8 +39,12 @@ func (s *forkSuite) setUp() {
 		prevNS = testNamespace
 		ns = createTestNamespace(s.cluster)
 
-		setupObjectStore()
-		DeferCleanup(teardownObjectStore)
+		if s.privateStore {
+			DeferCleanup(teardownPrivateObjectStore, setupPrivateObjectStore())
+		} else {
+			setupObjectStore()
+			DeferCleanup(teardownObjectStore)
+		}
 		setupS3Client()
 		DeferCleanup(teardownS3Client)
 

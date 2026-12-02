@@ -183,12 +183,14 @@ func TestLoopReportsForkCheckErrors(t *testing.T) {
 }
 
 // Without a fork source there is nothing to check, and an idle primary must not
-// read the index on every tick trying to.
+// read the store on every tick trying to: it loads the index once.
 func TestLoopWithoutForkSourceSkipsTheCheck(t *testing.T) {
 	t.Parallel()
 	store := newCountingStore()
 	seedIndex(t, store, objectstore.ArchiveIndex{Segments: []objectstore.ArchiveSegment{oldSegment(otherUUID + ":1-219")}})
 	loop, mock := idleLoop(t, store, nil)
+	expectWritable(mock, true)
+	runTick(loop)
 	before := store.gets
 	expectWritable(mock, true)
 	runTick(loop)
@@ -199,8 +201,9 @@ func TestLoopWithoutForkSourceSkipsTheCheck(t *testing.T) {
 
 // A primary with no fork-check authority (a MariaDB replica cluster's
 // designated primary has no timeline) retries the check on every writable
-// pass, but must not read the index to find out it cannot judge it. The forks
-// an archive pass read keep being reported.
+// pass, but must not read the index each time to find out it cannot judge it:
+// it reads it once, when it loads it. The forks an archive pass read keep
+// being reported.
 func TestLoopWithoutAuthorityDoesNotReadTheIndex(t *testing.T) {
 	t.Parallel()
 	store := &indexReadCounter{memStore: newMemStore()}
@@ -219,8 +222,8 @@ func TestLoopWithoutAuthorityDoesNotReadTheIndex(t *testing.T) {
 	if calls != 3 {
 		t.Fatalf("authority asked %d times over 3 passes, want 3", calls)
 	}
-	if reads := store.reads; reads != 0 {
-		t.Fatalf("the index was read %d times without an authority to judge it", reads)
+	if reads := store.reads; reads != 1 {
+		t.Fatalf("the index was read %d times without an authority to judge it, want once to load it", reads)
 	}
 	if got := loop.State(); len(got.Forks) != 1 || !got.ForkCheckedAt.IsZero() {
 		t.Fatalf("state = %+v, want the known forks kept and no check reported", got)
@@ -244,9 +247,9 @@ func (c *indexReadCounter) Exists(ctx context.Context, bucket, key string) (bool
 	return c.memStore.Exists(ctx, bucket, key)
 }
 
-func (c *indexReadCounter) GetJSONVersion(ctx context.Context, bucket, key string, v any) (string, bool, error) {
+func (c *indexReadCounter) GetJSONIfExists(ctx context.Context, bucket, key string, v any) (bool, error) {
 	c.count(key)
-	return c.memStore.GetJSONVersion(ctx, bucket, key, v)
+	return c.memStore.GetJSONIfExists(ctx, bucket, key, v)
 }
 
 func (c *indexReadCounter) GetJSON(ctx context.Context, bucket, key string, v any) error {
