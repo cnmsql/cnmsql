@@ -676,6 +676,24 @@ as `anchorServerUUID`, loaded onto `ReplayPlan.AnchorServerUUID`, and read by
 - **Reentrant.** After a successful replay cnmsql writes `.cnmsql-pitr-done` on the
   data directory. A retried restore Job sees the sentinel and skips replay
   instead of re-applying GTIDs (which `mysqld` would reject).
+- **Resumable.** A retry after a replay that was interrupted partway does not
+  apply a transaction twice. On MySQL the replay sets `GTID_NEXT`, so executed
+  transactions are skipped. `mariadb-binlog` has no such filter, so a MariaDB
+  positional replay reads the temporary server's `@@gtid_binlog_pos` and starts
+  after the sequence it reached (the temporary server runs with
+  `sync_binlog=1`, so that position holds everything the data does). The
+  MariaDB concatenation path (a time or latest target on a multi-domain
+  archive) cannot resume: it writes `.cnmsql-pitr-started` before streaming and
+  a retry that finds it fails with a clear error instead of replaying again.
+- **A dead client fails the replay.** The binlog client writes straight into the
+  SQL client's stdin, so when the SQL client exits on an error the binlog client
+  exits too and the restore Job fails, with both exit statuses reported.
+- **Large statements.** The binlog tools emit all the row events of a statement
+  as one base64 `BINLOG` statement, so the temporary server and the SQL client
+  both run with `max_allowed_packet` at its 1 GiB maximum.
+- **Whole-second time targets.** Binlog event timestamps are whole seconds. Both
+  flavors cut a `targetTime` at its second, so replay can stop up to one second
+  before a target with a fractional part and never after it.
 - **Anchor persistence across retries.** The backup's binlog-info is copied into
   the durable data directory, not just the scratch backup dir, so a retry that lost
   the scratch dir still replays from the correct anchor instead of from genesis.

@@ -126,7 +126,8 @@ type ReplayOptions struct {
 	// ExcludeGTIDs skips these GTIDs (mysqlbinlog --exclude-gtids); used to drop
 	// transactions already present in the restored base backup.
 	ExcludeGTIDs string
-	// MariaDB disables GTID-based bounds and uses positional/time bounds instead.
+	// MariaDB disables GTID-based bounds and uses positional/time bounds
+	// instead, and leaves the replayed transactions in the server's binary log.
 	MariaDB bool
 	// ExtraArgs are appended verbatim before the file list.
 	ExtraArgs []string
@@ -137,7 +138,14 @@ func ReplayArgs(o ReplayOptions) ([]string, error) {
 	if len(o.Files) == 0 {
 		return nil, fmt.Errorf("binlog: at least one file is required")
 	}
-	args := []string{"--disable-log-bin"}
+	var args []string
+	if !o.MariaDB {
+		// MySQL records each replayed GTID in gtid_executed with the session's
+		// binary log off. MariaDB advances gtid_binlog_pos only for what it
+		// writes to the binary log, and an interrupted replay resumes from that
+		// position: its replay has to be logged.
+		args = append(args, "--disable-log-bin")
+	}
 	if o.StopDatetime != "" {
 		args = append(args, "--stop-datetime="+o.StopDatetime)
 	}

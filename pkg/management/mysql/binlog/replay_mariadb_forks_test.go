@@ -472,3 +472,29 @@ func TestMariaDBTimeTargetStopsBeforeAGap(t *testing.T) {
 		t.Fatalf("a target past the gap: err = %v, want ErrForkedTimeline", err)
 	}
 }
+
+// Binlog event stamps are whole seconds, so a target with a fraction of a
+// second is cut at its second, as MySQL's --stop-datetime is: nothing stamped
+// in the target's own second is replayed, since it may have committed after
+// the target.
+func TestMariaDBTimeTargetDropsTheFractionOfASecond(t *testing.T) {
+	t.Parallel()
+	at := func(sec int) time.Time { return time.Date(2026, 12, 2, 12, 0, sec, 0, time.UTC) }
+	files := []PositionalFile{{Path: "a", Segment: "a", Boundaries: []TxnBoundary{
+		{Seq: 11, Server: 1, StartPos: 4, Time: at(39)},
+		{Seq: 12, Server: 1, StartPos: 100, Time: at(40)},
+		{Seq: 13, Server: 1, StartPos: 200, Time: at(40)},
+		{Seq: 14, Server: 1, StartPos: 300, Time: at(41)},
+	}}}
+	plan := ReplayPlan{
+		Segments:   []ReplaySegment{{ServerUUID: "a"}},
+		TargetTime: at(40).Add(500 * time.Millisecond),
+	}
+	chunks, err := PlanMariadbReplay(plan, files, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(chunks) != 1 || chunks[0].StopPosition != 100 {
+		t.Fatalf("chunks = %+v, want replay stopped before the transactions stamped 12:00:40", chunks)
+	}
+}

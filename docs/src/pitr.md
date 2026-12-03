@@ -453,7 +453,12 @@ RTO.
   unarchived logs unless an operator explicitly bypasses the guard.
 - Recovery replay is reentrant. After successful replay, cnmsql writes
   `.cnmsql-pitr-done` in the data directory. If the restore Job retries, it
-  skips replay instead of reapplying GTIDs.
+  skips replay instead of reapplying GTIDs. A retry after an interrupted replay
+  continues where that attempt stopped: MySQL skips the GTIDs it already
+  executed, and MariaDB resumes after the sequence the data directory reached.
+- Replay raises `max_allowed_packet` to 1 GiB on the temporary server and the
+  client, since a whole row-based statement is replayed as one packet. A single
+  statement whose row image is larger than about 750 MB cannot be replayed.
 
 ## Status and failure surfaces
 
