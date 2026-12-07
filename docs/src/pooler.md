@@ -19,6 +19,10 @@ small cnmsql manager process runs as PID 1 in every ProxySQL pod and applies
 that table to ProxySQL. ProxySQL's own `read_only` monitor is not used to move
 servers between hostgroups.
 
+This page covers using a Pooler. For how routing, account sync and TLS work
+inside, see [Pooler internals](pooler-internals.md). Every field is listed in
+the [API reference](#api-reference) at the end of this page.
+
 ## Ports
 
 The Pooler creates a Service named after it with two ports:
@@ -331,3 +335,55 @@ people you would trust with those hashes.
 - `readWriteSplit.consistency: ReadYourWrites` is not supported yet.
 - Accounts must have host `'%'`.
 - Other proxies (MySQL Router, MaxScale) are not supported.
+
+## API reference
+
+`Pooler` is in the `mysql.cnmsql.co/v1alpha1` API group. It is namespaced,
+with the short name `pooler`. `kubectl get poolers` shows the columns Cluster,
+Split, Instances, Ready and Age. The `scale` subresource maps to
+`spec.instances` and `status.instances`, so `kubectl scale pooler <name>
+--replicas=N` works. The generated reference is in
+[API reference](api-reference.md#pooler).
+
+### `spec`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `cluster.name` | string | required | The Cluster in the same namespace the pooler fronts. Immutable. The Cluster may be created after the Pooler: until it exists, `Ready` is `False` with reason `ClusterNotFound` and nothing is created. |
+| `instances` | int32 | `1` | Number of ProxySQL pods. `0` keeps the Pooler with no pods. A PodDisruptionBudget is created above 1. |
+| `readOnlyPort` | bool | `true` | Exposes port 3307 (replicas only) on the Service. `false` removes it from the Service only: the pods still listen, and still send everything there to replicas. |
+| `readWriteSplit.enabled` | bool | `false` | Sends plain `SELECT` statements on port 3306 to replicas. See [Read/write splitting](#readwrite-splitting). |
+| `readWriteSplit.consistency` | `Eventual` \| `ReadYourWrites` | `Eventual` | Consistency of split reads. `ReadYourWrites` is refused by the webhook until it is implemented. |
+| `imageName` | string | operator default | ProxySQL image (3.0 or newer). The installation default is `proxysql/proxysql:3.0.13`, or the operator's `--pooler-image`. |
+| `proxysql.parameters` | map[string]string | none | ProxySQL global variables. Only `mysql-*` keys. `admin-*` keys and the [variables the operator owns](#tuning-proxysql) are refused. |
+| `template.metadata` | labels, annotations | none | Added to the pods. Label keys reserved by cnmsql are dropped. |
+| `template.resources` | ResourceRequirements | none | Resources of the `proxysql` container. |
+| `template.affinity` | Affinity | none | Pod affinity rules. |
+| `template.nodeSelector` | map[string]string | none | Node selector of the pods. |
+| `template.tolerations` | []Toleration | none | Tolerations of the pods. |
+| `serviceTemplate` | ServiceTemplateSpec | none | Metadata and spec merged into the pooler Service, as for Cluster Services. |
+| `monitoring.enablePodMonitor` | bool | `false` | Creates a PodMonitor for ProxySQL's `/metrics` on port 6070. |
+| `certificates.serverTLSSecret` | string | issued | Client-facing certificate Secret (`tls.crt`, `tls.key`). Required when the Cluster brings its own CA. |
+| `certificates.clientTLSSecret` | string | issued | Certificate the pooler presents to the instances: CN `cnmsql-pooler`, chaining to the Cluster's client CA. Required when the Cluster brings its own CA or sets `spec.certificates.clientCASecret`. |
+| `paused` | bool | `false` | Runs `PROXYSQL PAUSE`: the pods stop accepting client connections but keep running. |
+
+The webhook checks the certificate requirements against the Cluster when the
+Cluster exists. A Pooler created before its Cluster is admitted, and the
+controller reports the problem instead.
+
+### `status`
+
+| Field | Description |
+|---|---|
+| `servers[]` | The routing table the operator computed. Each entry has `hostgroup` (`writer`, `splitReader` or `replica`), `instance`, `host` (the instance Service DNS name), `port`, `state` (`ONLINE`, `OFFLINE_SOFT` or `OFFLINE_HARD`, as in ProxySQL's `mysql_servers.status`) and `weight`. See [routing](pooler-internals.md#routing-the-operator-decides-proxysql-applies). |
+| `skippedUsers[]` | Accounts not proxied: `name`, `host` and `reason` (`HostNotWildcard`, `UnsupportedPlugin`, `Locked` or `CertificateRequired`). Never a password hash. |
+| `instances` | Number of ProxySQL pods. |
+| `readyInstances` | Number of ready ProxySQL pods. |
+| `conditions[]` | `Ready`, `RoutingApplied`, `UsersSynced`, `WriterAvailable` and `UnsupportedVersion`. See [Status and conditions](#status-and-conditions). |
+
+### Annotations
+
+| Annotation | On | Meaning |
+|---|---|---|
+| `mysql.cnmsql.co/sync-users` | Pooler | Changing its value makes every pod sync accounts at once. The DatabaseUser controller bumps it on each change. You can set it yourself after creating accounts in SQL. |
+
