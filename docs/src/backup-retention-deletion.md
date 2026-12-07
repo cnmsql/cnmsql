@@ -325,6 +325,15 @@ Retention also needs credentials the operator may use; see
   [ScheduledBackup retention](#scheduledbackup-retention-backup-objects) below.
 - It is purely time-based. Count-based bounds live on the ScheduledBackup, not on
   the Cluster policy.
+- It does not run on a cluster that is not `Ready`, such as a hibernated
+  cluster or one without a primary. Nothing expires there, base backups
+  included.
+- It does not delete a binary log the index still lists. If the primary's
+  archiver does not apply the request, because archiving is off or the
+  archiver keeps failing, base backups still expire and binary logs do not.
+- It does not report a stalled or failing pass beyond an Info log line. Watch
+  the size of the archive store. See [Known risks and
+  limits](pitr.md#known-risks-and-limits).
 
 ## ScheduledBackup retention (Backup objects)
 

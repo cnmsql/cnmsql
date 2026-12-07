@@ -599,6 +599,63 @@ recovery primary. It can block obvious failures, such as a `targetGTID` beyond
   store and MySQL versions.
 - Replica clusters, which keep following another cluster's archive or a live
   source, remain future work; see design 036.
+- **Binary log expiry can stop without a signal.** Binary logs are deleted only
+  after the primary's archiver drops them from the index (see [retention
+  GC](backup-retention-deletion.md#finding-the-expired-binlogs)). Expiry stops
+  in these cases:
+  - the cluster is not `Ready` (hibernated, or without a primary): no
+    retention pass runs at all, and base backups are not expired either;
+  - archiving is turned off, or the archiver keeps failing: base backups still
+    expire, binary logs do not;
+  - a pass fails after deleting a base backup: the binary logs that backup
+    covered wait until the next base backup expires.
+
+  A failed pass is logged at Info level. No condition, event or status field
+  reports it, so the only sign is a growing bucket: alert on the archive
+  store's size. An object-store lifecycle rule is not a fix. It deletes files
+  the index still lists, and those leave holes recovery refuses to cross.
+- **Replica lag and the binary log horizon.** A base backup or snapshot taken
+  on a lagging replica is anchored before its `startedAt`. Retention keeps
+  binary logs from the oldest retained backup's `startedAt`, so the binary logs
+  between that backup's anchor and its start can be expired while it is
+  retained. A recovery from that backup then fails with `ErrArchiveGap`.
+  Take base backups from the primary, or from a replica with no lag.
+- **Stale reads can let a demoted primary write the index once.** On a store
+  without read-after-write consistency (Swift, some S3-compatible stores), the
+  generation fence can read an old index and let a demoted primary overwrite
+  it once. Its successor repairs the index on its next pass, within about a
+  minute. A recovery that reads the index during that minute sees less than
+  the archive holds.
+- **The archive does not always heal.** A binary log deleted from the store
+  outside the operator is shipped again only while the primary still has it
+  on disk. Otherwise the hole stays, and recovery refuses to cross it.
+- **Expired files can be shipped again.** The archiver remembers in memory
+  which expired files it must not ship again. After an instance manager
+  restart, an expired binary log still on the primary's disk is uploaded once
+  more, and deleted again by the next retention pass. This costs storage and
+  requests, not correctness.
+- **Statement size.** Replay runs with `max_allowed_packet` at its 1 GiB
+  maximum. The binlog tools send the row events of one statement as a single
+  base64 `BINLOG` statement, so a statement with more than about 750 MB of row
+  images cannot be replayed, and no target after it can be reached.
+- **`targetTime` works at whole seconds.** Binlog event stamps are whole
+  seconds, so a fractional target is cut to its second. Replay can stop up to
+  a second early, never late.
+- **MariaDB `targetGTID` supports a single replication domain.**
+- **An interrupted MariaDB concatenation replay cannot resume.** A MariaDB
+  restore with a `targetTime`, or over a multi-domain archive, streams the
+  binary logs as one sequence. If it is interrupted, the retry fails with
+  `ErrReplayInterrupted`. Delete the recovering cluster and create it again.
+  Positional replays resume after the last applied transaction.
+- **A MariaDB replay is written to the recovered primary's binary log.** The
+  recovered primary starts with the whole replayed window in its binary logs,
+  and its archiver uploads that window into the new cluster's archive. Allow
+  for the storage, and for the time it takes on a long replay.
+- **Downgrading the operator while 0.11 instance managers run** can undo
+  retention drops and dead-branch records written by the older operator. See
+  [Downgrading to 0.10.x](operator-upgrades.md#downgrading-to-010x).
+- Volume snapshots used as base backups have limits of their own. See
+  [Volume snapshot limits](volume-snapshots.md#limits).
 
 ## Verification coverage
 

@@ -184,6 +184,239 @@ the operator Deployment has been updated to a new image.
 Newest release first. Each section says what changes when you upgrade the
 operator to that release, and what to do.
 
+### Upgrading from 0.10.x to 0.11.0
+
+0.11.0 adds features: volumeSnapshot backups, the Pooler, runtime parameter
+changes and semi-sync degradation handling. It also changes how the binary log
+archive is maintained. Nothing 0.10.x accepted is refused, except in the two
+cases under [Before upgrading](#before-upgrading-to-0110). Data, backups and
+archives carry over.
+
+For most clusters this is an ordinary operator upgrade:
+[rolling](#rolling-upgrade-default) by default, or with no restart when
+`inPlaceInstanceManagerUpdates` is enabled. The exception is a cluster with
+semi-sync `dataDurability: required`, which restarts every instance either way
+(see [below](#semi-sync-required-clusters-restart-once)).
+
+#### What changes
+
+These need no action, but change what you see:
+
+- **The primary is the only writer of the binary log archive index** (design
+  047). In 0.10.x the operator's retention also rewrote `_index.json`. It
+  now writes its requests to two files next to the index, and the primary's
+  archiver applies them: `_retention.json` names the binary logs to drop, and
+  `_disowned.json` records dead-branch transactions. Retention deletes a
+  binary log only once the index no longer lists it. See [the cluster
+  index](./pitr-internals.md#cluster-index-_indexjson) and [finding the
+  expired binlogs](./backup-retention-deletion.md#finding-the-expired-binlogs).
+- **Binary log expiry depends on the primary's archiver.** If the archiver
+  does not run, because archiving is off or the archiver keeps failing, the
+  cluster's binary logs are not expired. Its base backups still are. As in
+  0.10.x, a cluster that is not `Ready` (hibernated, or without a primary)
+  expires nothing. See [Known risks and
+  limits](./pitr.md#known-risks-and-limits).
+- **Changing `spec.mysql.parameters` no longer always restarts the
+  instances.** The operator first tries to apply each changed parameter with
+  `SET GLOBAL`. Parameters the server takes are applied without a restart. The
+  others are applied with a rolling restart, as before. The outcome is
+  reported in the `ParametersAppliedAtRuntime` and `ParametersRequireRestart`
+  events. A parameter applied at runtime and then removed from the spec still
+  needs a restart to take its old value back, and the operator does that
+  restart. See [design 043](https://github.com/cnmsql/cnmsql/blob/main/design/043-online-parameter-changes.md).
+- **Semi-sync clusters report a `SemiSyncDegraded` condition** when the primary
+  has run without replica acknowledgements for
+  `spec.mysql.semiSync.degradedAfterSeconds` (10 by default). Alerts on
+  cluster conditions may start firing for clusters that were already falling
+  back to asynchronous replication. `readOnlyAfterDegradedSeconds` (off by
+  default) makes the primary read-only after that long, so writes stall
+  instead of going unprotected.
+- **Point-in-time recovery fixes** from the 0.11 PITR test:
+  - binary log rotation no longer stops being forced after a large
+    transaction, so the RPO holds at `targetRPOSeconds`;
+  - replay handles statements up to 1 GiB;
+  - a restore fails, instead of hanging, when the SQL client dies;
+  - an interrupted MariaDB replay resumes from where it stopped;
+  - a MariaDB `targetTime` stops at its second, never after it.
+- **A failback undoes a dead branch.** If an instance whose transactions were
+  recorded as a dead branch is promoted after all, MySQL drops them from
+  `_disowned.json`. Backups that were refused with `ErrBackupOnDeadBranch` are
+  usable again. MariaDB records are not changed.
+- New objects and events:
+  - the `Pooler` CRD (ProxySQL) and its `vpooler-v1alpha1.cnmsql.co` webhook;
+  - Backups with `method: volumeSnapshot`, and `spec.backup.volumeSnapshot` on
+    Clusters;
+  - the manager flag `--pooler-image`;
+  - the events `ParametersAppliedAtRuntime`, `ParametersRequireRestart` and
+    `IgnoredParameter`.
+
+  The operator's ClusterRole gains:
+  - `apps/deployments`, for Poolers;
+  - read access to `persistentvolumes`;
+  - `volumesnapshots`, `volumesnapshotcontents` and `volumesnapshotclasses`.
+
+  The snapshot CRDs are optional. Without them the operator starts, and
+  volumeSnapshot Backups are polled instead of watched.
+
+#### Semi-sync required clusters restart once
+
+On a cluster with `spec.mysql.semiSync.enabled: true` and `dataDurability:
+required`, the operator now writes `rpl_semi_sync_source_wait_no_replica = ON`
+(`rpl_semi_sync_master_wait_no_slave` on older servers and MariaDB) into
+`my.cnf`, so that a parameter or a manual `SET GLOBAL` cannot turn it off.
+That is the server default, so behavior does not change, but the rendered
+configuration does, so every instance of such a
+cluster is restarted once after the upgrade, primary last, even with
+`inPlaceInstanceManagerUpdates`. Plan it like a rolling restart.
+
+The same clusters can no longer set that variable in `spec.mysql.parameters`.
+An update to a Cluster that sets it is refused. A Cluster that already sets
+it keeps running, the operator ignores the parameter, and it emits an
+`IgnoredParameter` Warning event.
+
+List the affected clusters:
+
+```sh
+kubectl get clusters.mysql.cnmsql.co -A -o json | jq -r '.items[]
+  | select(.spec.mysql.semiSync.enabled == true and .spec.mysql.semiSync.dataDurability == "required")
+  | "\(.metadata.namespace)/\(.metadata.name)"'
+```
+
+#### Binary log expiry pauses until the instances are upgraded
+
+The operator is upgraded before the instance managers. A 0.10.x archiver does
+not read `_retention.json`, so the index keeps listing the expired binary logs
+and the 0.11 operator deletes none of them. Expiry resumes once the primary's
+instance manager runs 0.11.0. Nothing is lost while it waits. With the rolling
+upgrade the wait is the length of the rollout. With
+`inPlaceInstanceManagerUpdates` the wait is a few minutes.
+
+A dead branch the operator records during that window goes to
+`_disowned.json`, which a 0.10.x archiver does not read either. It is applied
+once the primary is upgraded.
+
+#### Before upgrading {#before-upgrading-to-0110}
+
+1. If you apply CRDs yourself rather than through `helm upgrade`, apply the
+   0.11.0 CRDs first. They add the `Pooler` CRD and new fields on `Cluster`
+   and `Backup`.
+
+2. Check that every cluster is `Ready`:
+
+   ```bash
+   kubectl get clusters.mysql.cnmsql.co -A
+   ```
+
+3. List the semi-sync `required` clusters (see
+   [above](#semi-sync-required-clusters-restart-once)). Plan one restart for
+   each, and remove `rpl_semi_sync_*_wait_no_*` from their
+   `spec.mysql.parameters` so later updates are accepted.
+
+4. If a Cluster uses a server certificate you supply
+   (`spec.certificates.serverTLSSecret`), check that its common name is not
+   `cnmsql-pooler`. 0.11.0 reserves that name for Pooler client certificates
+   and blocks a Cluster whose server certificate carries it:
+
+   ```bash
+   kubectl get secret <serverTLSSecret> -n <namespace> -o jsonpath='{.data.tls\.crt}' \
+     | base64 -d | openssl x509 -noout -subject
+   ```
+
+5. If you run the namespaced install with a Role you maintain yourself, add
+   the rules from `config/namespaced/role_namespaced.yaml`: Deployments for
+   Poolers, and VolumeSnapshots.
+
+6. If clusters archive binary logs, note the size of each archive. A bucket
+   that keeps growing after the upgrade is the only sign that expiry has
+   stalled (see [below](#after-upgrading-to-0110)).
+
+7. With the default rolling upgrade, plan for one restart of every instance
+   and a switchover.
+
+#### Upgrading {#upgrading-to-0110}
+
+```bash
+helm upgrade cnmsql oci://ghcr.io/cnmsql/charts/cnmsql \
+  -n <operator-namespace> --version 0.11.0
+```
+
+Or, with the plain manifests:
+
+```bash
+kubectl apply --server-side -f https://raw.githubusercontent.com/cnmsql/cnmsql/v0.11.0/dist/install.yaml
+```
+
+Watch the rollout until every instance runs the new manager and every
+cluster is `Ready`:
+
+```bash
+kubectl get clusters.mysql.cnmsql.co -A -w
+```
+
+Avoid switchovers and planned failovers until the rollout is done. During the
+rollout the operator and the instances run different versions (see
+[above](#binary-log-expiry-pauses-until-the-instances-are-upgraded)).
+
+#### After upgrading {#after-upgrading-to-0110}
+
+1. On each archiving cluster, check that the primary's archiver applies the
+   retention requests. After the next retention pass (at most an hour, or
+   right after a base backup expires), the request should name nothing the
+   index still lists. Read both files, with the archive store's
+   destination path and the cluster name:
+
+   ```bash
+   aws s3 cp s3://<bucket>/<path>/<cluster>/binlogs/_retention.json - | jq '.binlogs'
+   aws s3 cp s3://<bucket>/<path>/<cluster>/binlogs/_index.json - | jq '.generation'
+   ```
+
+   An empty or missing `_retention.json` is fine: nothing has expired yet.
+
+2. Check the `ContinuousArchiving` condition and `status.continuousArchiving`
+   of each archiving cluster. `lastArchivedTime` should advance at least every
+   `targetRPOSeconds`.
+
+3. Put an alert on the size of each archive bucket, or prefix. Stalled binary
+   log expiry raises no condition or event in 0.11.0 (see [Known risks and
+   limits](./pitr.md#known-risks-and-limits)).
+
+4. Take a base backup of each cluster you may need to recover. A restore from
+   a backup taken by 0.11.0 exercises only 0.11.0 code.
+
+5. Upgrade the `kubectl cnmsql` plugin.
+
+#### Downgrading to 0.10.x {#downgrading-to-010x}
+
+A downgrade is another instance-manager upgrade: rolling, or in place. Data is
+not affected. Keep in mind:
+
+- **Downgrade the operator and the instances together, and do it quickly.**
+  The operator goes back first. Until each primary's instance manager is
+  rolled back, a 0.11.0 primary keeps writing its own copy of the index. Its
+  next write overwrites what the 0.10.x operator wrote directly: binary logs
+  the old retention dropped, and dead branches it recorded. Use
+  `inPlaceInstanceManagerUpdates` to keep that window short, and avoid
+  failovers and switchovers until the rollout is done. After the downgrade,
+  check that no cluster reports `ArchiveForked`.
+- `_retention.json` and `_disowned.json` are left in the archive and ignored
+  by 0.10.x. Leave them. If you upgrade again later, the 0.11.0 operator
+  writes `_retention.json` again on its first retention pass.
+- 0.10.x does not know `spec.backup.volumeSnapshot`, Backups with `method:
+  volumeSnapshot`, Poolers, or the new semi-sync fields. Delete Poolers and
+  stop snapshot Backups before downgrading. Their VolumeSnapshots stay, but
+  0.10.x cannot recover from them.
+- A semi-sync `required` cluster restarts once more: its `my.cnf` loses
+  `wait_no_replica = ON`.
+- Changes to `spec.mysql.parameters` restart the instances again, as in
+  0.10.x. A cluster that had a parameter change applied at runtime restarts
+  once on the downgrade: 0.10.x computes the Pod template from the spec,
+  and the running Pods were computed without that change.
+- If you install with `kubectl apply --server-side`, delete the operator's
+  `ValidatingWebhookConfiguration` before applying the 0.10.x manifests, and
+  apply them right away. cert-manager's CA injector otherwise keeps the
+  `vpooler-v1alpha1.cnmsql.co` entry alive, and it fails every Pooler request.
+- Use the 0.10.x plugin after the downgrade.
+
 ### Upgrading from 0.9.x to 0.10.0
 
 0.10.0 is mostly a security release. Several of its fixes refuse things that
