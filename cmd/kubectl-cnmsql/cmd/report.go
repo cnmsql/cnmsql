@@ -308,7 +308,8 @@ func runReportCluster(
 	}
 	if opts.includeLogs {
 		sections = append(sections, func(z *zip.Writer, folder string) error {
-			if err := streamClusterLogsToZip(ctx, env, clusterName, cluster.Namespace, folder, opts.logTimeStamp, z); err != nil {
+			err := streamClusterLogsToZip(ctx, env, clusterName, cluster.Namespace, folder, opts.logTimeStamp, z)
+			if err != nil {
 				return err
 			}
 			return streamPoolerLogsToZip(ctx, env, poolers.Items, folder, opts.logTimeStamp, z)

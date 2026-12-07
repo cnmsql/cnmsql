@@ -118,7 +118,8 @@ func TestReportIncludesPoolers(t *testing.T) {
 
 	out := filepath.Join(t.TempDir(), "report.zip")
 	if err := runReportCluster(context.Background(), testClusterName,
-		plugin.ReportFormatYAML, out, clusterReportOptions{includeLogs: true}, time.Date(2026, 8, 14, 10, 0, 0, 0, time.UTC)); err != nil {
+		plugin.ReportFormatYAML, out, clusterReportOptions{includeLogs: true},
+		time.Date(2026, 8, 14, 10, 0, 0, 0, time.UTC)); err != nil {
 		t.Fatalf("runReportCluster() error = %v", err)
 	}
 	zr, err := zip.OpenReader(out)
