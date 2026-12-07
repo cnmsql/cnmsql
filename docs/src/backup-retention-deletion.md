@@ -202,7 +202,10 @@ or volume snapshots, and an established primary. Each pass:
    that horizon can no longer be replayed onto any retained base. Only the
    writable primary writes `_index.json`, so retention first asks it to drop
    them (`binlogs/_retention.json`) and deletes them on a later pass, once the
-   index no longer lists them: the index never names a deleted file. With no
+   index no longer lists them: the index never names a deleted file. A file
+   requested on an earlier pass is deleted only while its manifest still says
+   it expired, and one requested because its manifest was gone is never
+   carried over. With no
    writable primary running, nothing applies the request and no binlog is
    deleted. A binlog only expires behind
    an expired base backup, so a pass lists the archive but reads per-file
@@ -226,9 +229,10 @@ With a separate archive store, base and logical backups expire in
 horizon still comes from the retained base backups.
 
 Binlog GC is conservative: a segment with an unknown (zero) last-event time is
-kept rather than risk shortening the PITR window. The index is rewritten **last**,
-so a mid-run failure leaves a still-valid index and orphans are cleaned on the
-next pass.
+kept rather than risk shortening the PITR window. Retention never writes the
+index: a mid-run failure leaves it as the primary last wrote it, and the
+binlogs that pass would have expired wait for the next pass that expires a
+base backup.
 
 #### Finding the expired binlogs
 

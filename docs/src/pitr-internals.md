@@ -132,10 +132,11 @@ itself carries:
   shipped.
 - `generation`, the highest `status.currentPrimaryGeneration` of a primary that
   wrote it (see [Fencing](#fencing)).
-- `disowned`, every transaction ever recorded as disowned (a MySQL `gtidSet`, or
+- `disowned`, every transaction recorded as disowned (a MySQL `gtidSet`, or
   MariaDB `ranges`), whether by a fork record or by a base backup found on a
-  dead branch. Unlike fork records it is not attached to a segment, so it
-  outlives retention.
+  dead branch, less what the surviving timeline holds again (see [the fork
+  check](#the-fork-check)). Unlike fork records it is not attached to a
+  segment, so it outlives retention.
 - `archivedThrough`, the time before which every transaction the primary
   committed is archived.
 - `mariadbTimeline`, the MariaDB primary timeline (see [Replication and
@@ -233,9 +234,14 @@ flowchart LR
   `_disowned.json` (the transactions of dead-branch base backups), which the
   primary reads at most every five minutes and applies on its next write.
   Retention deletes an expired file only once the index no longer lists it,
-  and asks for index entries whose manifest is gone to be dropped too.
-  Recovery merges `_disowned.json` into the index it reads, since no primary
-  may be running to do it.
+  and asks for index entries whose manifest is gone to be dropped too (marked
+  `dangling` in the request). The primary never lists an expired file of its
+  own again, nor ships it again while mysqld keeps it on disk; a dangling one
+  it still has it ships again, and lists once retention withdraws it.
+  Retention carries a file into its next request only while its manifest
+  still says it expired. Recovery merges `_disowned.json` into the index it
+  reads, since no primary may be running to do it; the operator drops from it
+  what the primary holds again.
 - **Archived through.** Once every rotated log is shipped, everything committed
   before the archiver's last forced rotation is archived, and while the active
   log has not grown since, everything committed at all. The primary stamps that
@@ -287,17 +293,11 @@ writable.
   the segment holds past it is disowned. History the timeline has no verdict on
   records nothing.
 
-The primary, retention and (on MariaDB) a draining former primary all write the
-index, so every index write is a compare-and-swap: an S3 conditional PUT (`If-Match` on
-the ETag it read, `If-None-Match: *` to create it). A writer that loses the race
-re-reads the index and re-applies its change on top of the winner's, so neither
-change is lost, and a primary holding a stale copy cannot bring back a segment
-retention just dropped. A store that does not implement conditional PUTs
-answers 501 and gets unconditional writes from then on. There a lost write
-delays a fork record by one pass, because the transactions are still disowned
-and the next check finds them again, and an archived file dropped from a
-segment's list is put back by its archiver's next index write (see [Archiving
-guarantees](#archiving-guarantees)).
+Only the writable primary writes the index (see [Archiving
+guarantees](#archiving-guarantees)), from its own copy, so no write needs a
+conditional PUT. A demoted primary finishing a pass reads the stored
+generation first and stops at a newer one; a stale read can hide it, and then
+the successor's next write, within about a minute, puts its own copy back.
 
 The primary reports the records it read in its archiving status, and the
 operator mirrors them into `status.continuousArchiving.forkGTIDs` and
