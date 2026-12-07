@@ -125,6 +125,11 @@ const sidebars = {
     },
     {
       type: 'doc',
+      id: 'pooler-internals',
+      label: 'Pooler Internals',
+    },
+    {
+      type: 'doc',
       id: 'backup-retention-deletion',
       label: 'Backup Retention and Deletion',
     },

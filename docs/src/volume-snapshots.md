@@ -298,8 +298,9 @@ the snapshot.
 ### Point-in-time recovery
 
 With binlog archiving on the source, add a `recoveryTarget`. The archive is the
-one the Backup records in `status.binlogObjectStore`; the recovering cluster
-needs `spec.backup.objectStore` as for any point-in-time recovery.
+one the Backup records in `status.binlogObjectStore`. Only a Backup that
+records none, because it was taken without archiving, replays from the
+recovering cluster's own `spec.backup.objectStore`.
 
 ```yaml
   bootstrap:
@@ -365,3 +366,33 @@ See [Retention GC](backup-retention-deletion.md#retention-gc).
 - `BackupBeforeUpgrade` always takes an XtraBackup backup.
 - `kubectl cnmsql backup download` refuses a snapshot Backup: there is nothing
   in the object store to download.
+- **Do not reuse the name of a deleted snapshot Backup** on the same cluster.
+  The anchor in `cnmsql-snapshot.json` is matched to its Backup by name only,
+  and a cold snapshot does not remove the file an earlier online snapshot left
+  on the data directory. A cold Backup named like a deleted online one can
+  therefore be recovered from the older anchor. MySQL skips the transactions
+  it already holds and is not affected. MariaDB replays by position and
+  applies them twice: the restore fails on a duplicate key, or an update is
+  applied twice. ScheduledBackups name each Backup uniquely and are not
+  affected.
+- **MariaDB point-in-time recovery from a snapshot can fail with
+  `ErrAmbiguousAnchor`.** The snapshot manifest records the anchor's binary log
+  name and position, not the archive segment it belongs to. When several
+  incarnations in the archive have a binary log of that name, and the replay
+  cannot tell them apart by GTID, recovery stops before replaying anything.
+  That happens with a `targetTime`, on a multi-domain archive, and when the
+  anchor's sequence number is 0. Recover from an object-store backup instead.
+- **A snapshot clears `ArchiveGap`.** A completed snapshot Backup taken after
+  an archive gap anchors recovery past it, so the operator does not take its
+  automatic `<cluster>-archive-gap-<hash>` object-store backup. If the
+  namespace is lost with its VolumeSnapshots, a recovery from the object store
+  alone still cannot cross the gap. Keep an object-store backup schedule
+  alongside snapshots, and take an object-store backup after a gap.
+- **Durability settings.** A snapshot is consistent only if committed
+  transactions are on disk when the volume is cut. The operator does not
+  manage `innodb_flush_log_at_trx_commit`. With a value other than 1, the
+  snapshot can miss committed transactions.
+- **`targetImmediate` needs an archive.** A recovery with `targetImmediate`
+  from a snapshot Backup that records no archive is refused when the
+  recovering cluster has no `spec.backup.objectStore`, even though nothing
+  needs replaying. Leave out `recoveryTarget` to recover to the snapshot.
