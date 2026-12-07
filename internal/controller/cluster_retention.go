@@ -168,7 +168,10 @@ func (r *ClusterReconciler) reconcileObjectStoreRetention(
 	if _, err := binlogClient.GetJSONIfExists(ctx, binlogStore.Bucket, requestKey, &previous); err != nil {
 		return err
 	}
-	plan.CarryRequest(previous, archived, index)
+	if err := plan.CarryRequest(ctx, previous, archived, index,
+		objectstore.LookupBinlogManifests(binlogClient, binlogStore.Bucket)); err != nil {
+		return err
+	}
 
 	// Base backups and binlogs anchor recovery, so their expiry is applied
 	// before the logical pass below: a failure on the logical side must not
@@ -436,6 +439,9 @@ func requestIndexDrops(
 	for _, names := range request.Binlogs {
 		slices.Sort(names)
 	}
+	for _, names := range request.Dangling {
+		slices.Sort(names)
+	}
 	// Writing an unchanged request each hour would cost a PUT for nothing.
 	if !sameRequest(previous, *request) {
 		request.RequestedAt = time.Now().UTC()
@@ -453,11 +459,23 @@ func requestIndexDrops(
 
 // sameRequest reports whether two retention requests name the same files.
 func sameRequest(a, b objectstore.RetentionRequest) bool {
-	if requestedEntries(a) != requestedEntries(b) {
+	return sameFiles(a.Binlogs, b.Binlogs) && sameFiles(a.Dangling, b.Dangling)
+}
+
+// sameFiles reports whether two per-segment file lists name the same files.
+func sameFiles(a, b map[string][]string) bool {
+	count := func(m map[string][]string) int {
+		n := 0
+		for _, names := range m {
+			n += len(names)
+		}
+		return n
+	}
+	if count(a) != count(b) {
 		return false
 	}
-	for uuid, names := range a.Binlogs {
-		if !slices.Equal(names, b.Binlogs[uuid]) {
+	for uuid, names := range a {
+		if !slices.Equal(names, b[uuid]) {
 			return false
 		}
 	}

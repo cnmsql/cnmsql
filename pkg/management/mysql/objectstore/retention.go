@@ -19,6 +19,7 @@ package objectstore
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -95,6 +96,10 @@ type RetentionPlan struct {
 	// time, volume snapshots included. Binlogs ending before it are
 	// uncoverable. Zero when nothing expired.
 	Horizon time.Time
+	// Retained is the same oldest retained start whether or not anything
+	// expired: what a file requested on an earlier pass must still end before
+	// to be deleted now (see CarryRequest). Zero with no base backup at all.
+	Retained time.Time
 	// deleting holds the binlog keys already in DeleteBinlogKeys.
 	deleting map[string]bool
 }
@@ -173,6 +178,7 @@ func PlanRetentionWithSnapshots(backups []BackupEntry, snapshots []SnapshotEntry
 		retain(entry.StartedAt)
 	}
 
+	plan.Retained = horizon
 	// Nothing expired: leave binlogs alone (the oldest backup still covers the
 	// whole archive). With no backup at all there is no horizon to anchor on,
 	// and the archive is never stranded.
@@ -209,30 +215,69 @@ func (plan *RetentionPlan) ExpireBinlogs(expired []ArchivedBinlog, index *Archiv
 	}
 }
 
+// ManifestLookup reads one archived file's manifest, reporting false when it
+// is not in the store.
+type ManifestLookup func(ctx context.Context, keys BinlogKeys) (BinlogMetadata, bool, error)
+
+// LookupBinlogManifests returns the ManifestLookup of the archive in bucket.
+func LookupBinlogManifests(client *Client, bucket string) ManifestLookup {
+	return func(ctx context.Context, keys BinlogKeys) (BinlogMetadata, bool, error) {
+		var meta BinlogMetadata
+		found, err := client.GetJSONIfExists(ctx, bucket, keys.ManifestKey, &meta)
+		return meta, found, err
+	}
+}
+
 // CarryRequest takes over the files the previous pass requested. Binlogs only
 // expire in the pass whose base backup expired, so a file that pass asked the
 // archiver to drop is not found expired again: the ones the index still lists
 // stay requested, and the ones it no longer lists and the store still holds
 // are deleted now. A nil index parks it, as in ExpireBinlogs.
-func (plan *RetentionPlan) CarryRequest(previous RetentionRequest, archived []ArchivedBinlog, index *ArchiveIndex) {
-	if index == nil {
-		return
+//
+// Nothing is carried on the previous request's word alone. Each file must
+// still be expired by its manifest: its last event before the oldest retained
+// base backup's start. A file requested as dangling is not carried at all
+// (RequestDanglingIndexEntries finds it again while it is), nor is one whose
+// manifest is gone: either may be shipped again, and a request carried over
+// it would have the archiver drop, and this pass delete, a file recovery
+// needs.
+func (plan *RetentionPlan) CarryRequest(
+	ctx context.Context, previous RetentionRequest, archived []ArchivedBinlog, index *ArchiveIndex,
+	lookup ManifestLookup,
+) error {
+	if index == nil || plan.Retained.IsZero() {
+		return nil
 	}
 	stored := make(map[string]BinlogKeys, len(archived))
 	for _, file := range archived {
 		stored[file.ServerUUID+"/"+file.Name] = file.Keys
 	}
-	for uuid, names := range previous.Binlogs {
-		for _, name := range names {
+	for _, uuid := range slices.Sorted(maps.Keys(previous.Binlogs)) {
+		for _, name := range previous.Binlogs[uuid] {
+			if previous.IsDangling(uuid, name) {
+				continue
+			}
+			// The listing finds a file by its manifest: one it lacks has none
+			// (or landed since, and is not expired).
+			keys, held := stored[uuid+"/"+name]
+			if !held {
+				continue
+			}
+			meta, found, err := lookup(ctx, keys)
+			if err != nil {
+				return err
+			}
+			if !found || meta.LastEventTime.IsZero() || !meta.LastEventTime.Before(plan.Retained) {
+				continue
+			}
 			if index.Lists(uuid, name) {
 				plan.Request.Add(uuid, name)
 				continue
 			}
-			if keys, ok := stored[uuid+"/"+name]; ok {
-				plan.deleteFile(keys)
-			}
+			plan.deleteFile(keys)
 		}
 	}
+	return nil
 }
 
 // ListBaseBackups walks a cluster's backup prefix and reads every base backup
@@ -400,7 +445,7 @@ func RequestDanglingIndexEntries(
 			if exists {
 				continue
 			}
-			request.Add(seg.ServerUUID, name)
+			request.AddDangling(seg.ServerUUID, name)
 			count++
 		}
 	}
