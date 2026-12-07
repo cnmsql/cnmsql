@@ -198,8 +198,10 @@ or volume snapshots, and an established primary. Each pass:
    the window. A cluster must always have something to recover from. So the
    deletable set is `{expired} \ {newest}`.
 3. **Expires uncoverable binlog segments.** The PITR horizon is the oldest
-   *retained* base backup's start time. Binlog segments whose last event predates
-   that horizon can no longer be replayed onto any retained base. Only the
+   *retained* base backup's start time. A binlog segment expires when its last
+   event predates that horizon and every retained base backup's anchor already
+   holds its transactions, so it can no longer be replayed onto any retained
+   base (see [finding the expired binlogs](#finding-the-expired-binlogs)). Only the
    writable primary writes `_index.json`, so retention first asks it to drop
    them (`binlogs/_retention.json`) and deletes them on a later pass, once the
    index no longer lists them: the index never names a deleted file. A file

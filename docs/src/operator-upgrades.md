@@ -238,6 +238,13 @@ These need no action, but change what you see:
   - a restore fails, instead of hanging, when the SQL client dies;
   - an interrupted MariaDB replay resumes from where it stopped;
   - a MariaDB `targetTime` stops at its second, never after it.
+- **Retention keeps the binary logs a lagging backup needs.** A base backup
+  taken on a lagging replica holds data from before it started. 0.10.x could
+  expire binary logs between that point and the backup's start while the
+  backup was retained. A binary log now expires only once every retained
+  backup's anchor holds its transactions, so expiry can come later than
+  before. See [finding the expired
+  binlogs](./backup-retention-deletion.md#finding-the-expired-binlogs).
 - **A failback undoes a dead branch.** If an instance whose transactions were
   recorded as a dead branch is promoted after all, MySQL drops them from
   `_disowned.json`. Backups that were refused with `ErrBackupOnDeadBranch` are

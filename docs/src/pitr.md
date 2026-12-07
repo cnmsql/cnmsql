@@ -615,16 +615,26 @@ recovery primary. It can block obvious failures, such as a `targetGTID` beyond
   store's size. An object-store lifecycle rule is not a fix. It deletes files
   the index still lists, and those leave holes recovery refuses to cross.
 - **Replica lag and the binary log horizon.** A base backup or snapshot taken
-  on a lagging replica is anchored before its `startedAt`. Retention keeps
-  binary logs from the oldest retained backup's `startedAt`, so the binary logs
-  between that backup's anchor and its start can be expired while it is
-  retained. A recovery from that backup then fails with `ErrArchiveGap`.
-  This needs a replica further behind than the backup takes to run, or any lag
-  for a volume snapshot. Backups default to `target: prefer-standby`, which
-  picks any Ready replica, and a replica is Ready however far behind it is
-  unless `spec.replication.maxReadyLag` is set. To avoid it, set
-  `maxReadyLag`, so that a lagging replica is not Ready and is not chosen, or
-  set the backup target to `primary`.
+  on a lagging replica holds data from before its `startedAt`. Retention keeps
+  such a backup's binary logs: a file behind the horizon expires only once
+  every retained backup's anchor holds its transactions (see [finding the
+  expired binlogs](backup-retention-deletion.md#finding-the-expired-binlogs)).
+  Three cases still fall back to the start time alone, and can expire binary
+  logs a lagging backup needs, so that recovery from it fails with
+  `ErrArchiveGap`:
+  - a backup with no recorded anchor: an object-store backup whose
+    `metadata.json` has no `anchorGTID`, or a cold snapshot that completed
+    without `status.endGTID`;
+  - a replica that applies transactions out of commit order
+    (`replica_preserve_commit_order=OFF`, which the operator does not set;
+    MySQL 8.0.27 and later default to `ON`);
+  - binary logs an earlier operator version already had the archiver drop
+    from the index. They stay out of it until the primary's instance manager
+    restarts.
+
+  To avoid these, set `spec.replication.maxReadyLag`, so that a lagging
+  replica is not Ready and is not chosen for a backup, or set the backup
+  target to `primary`.
 - **Stale reads can let a demoted primary write the index once.** On a store
   without read-after-write consistency (Swift, some S3-compatible stores), the
   generation fence can read an old index and let a demoted primary overwrite
