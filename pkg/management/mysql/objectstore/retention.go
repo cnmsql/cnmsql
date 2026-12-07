@@ -74,6 +74,10 @@ type SnapshotEntry struct {
 	// StartedAt and CompletedAt are the Backup's start and completion times.
 	StartedAt   time.Time
 	CompletedAt time.Time
+	// AnchorGTID is the Backup's anchor (status.endGTID), the GTID position of
+	// its consistent point. Empty when unknown: a cold snapshot completed
+	// without reading it.
+	AnchorGTID string
 }
 
 // RetentionPlan is the pure decision of a retention pass: which base backups and
@@ -100,6 +104,13 @@ type RetentionPlan struct {
 	// expired: what a file requested on an earlier pass must still end before
 	// to be deleted now (see CarryRequest). Zero with no base backup at all.
 	Retained time.Time
+	// Anchors are the known anchors of the retained base backups, volume
+	// snapshots included. A binlog behind the horizon expires only once each
+	// of them holds its transactions (see AnchorsHold).
+	Anchors []string
+	// Covers compares an anchor with a file's GTIDs (see NewAnchorCovers).
+	// Nil judges binlogs by the horizon alone.
+	Covers AnchorCovers
 	// deleting holds the binlog keys already in DeleteBinlogKeys.
 	deleting map[string]bool
 }
@@ -130,10 +141,12 @@ func (p RetentionPlan) Empty() bool {
 //   - The most recent base backup is always retained (the floor), even if
 //     expired — a cluster must always have something to recover from.
 //   - The recovery horizon is the oldest retained base backup's StartedAt. A
-//     binlog file whose last event predates the horizon is uncoverable (no
-//     retained base to apply it onto): ExpiredBinlogs finds those files and
-//     ExpireBinlogs adds them to the plan. The horizon is zero, and no binlog
-//     expires, unless a base backup did.
+//     binlog file whose last event predates the horizon, and whose
+//     transactions every retained base backup's known anchor already holds
+//     (AnchorsHold), is uncoverable: no retained base needs it applied.
+//     ExpiredBinlogs finds those files and ExpireBinlogs adds them to the
+//     plan. The horizon is zero, and no binlog expires, unless a base backup
+//     did.
 func PlanRetention(backups []BackupEntry, cutoff time.Time) RetentionPlan {
 	return PlanRetentionWithSnapshots(backups, nil, cutoff)
 }
@@ -148,9 +161,12 @@ func PlanRetention(backups []BackupEntry, cutoff time.Time) RetentionPlan {
 func PlanRetentionWithSnapshots(backups []BackupEntry, snapshots []SnapshotEntry, cutoff time.Time) RetentionPlan {
 	var plan RetentionPlan
 	var horizon time.Time
-	retain := func(startedAt time.Time) {
+	retain := func(startedAt time.Time, anchor string) {
 		if horizon.IsZero() || startedAt.Before(horizon) {
 			horizon = startedAt
+		}
+		if anchor != "" {
+			plan.Anchors = append(plan.Anchors, anchor)
 		}
 	}
 
@@ -163,7 +179,7 @@ func PlanRetentionWithSnapshots(backups []BackupEntry, snapshots []SnapshotEntry
 			plan.DeleteBackupPrefixes = append(plan.DeleteBackupPrefixes, entry.Prefix)
 			continue
 		}
-		retain(entry.Meta.StartedAt)
+		retain(entry.Meta.StartedAt, entry.Meta.AnchorGTID)
 	}
 
 	sortedSnapshots := slices.Clone(snapshots)
@@ -175,7 +191,7 @@ func PlanRetentionWithSnapshots(backups []BackupEntry, snapshots []SnapshotEntry
 			plan.DeleteSnapshotBackups = append(plan.DeleteSnapshotBackups, entry.BackupName)
 			continue
 		}
-		retain(entry.StartedAt)
+		retain(entry.StartedAt, entry.AnchorGTID)
 	}
 
 	plan.Retained = horizon
@@ -236,11 +252,12 @@ func LookupBinlogManifests(client *Client, bucket string) ManifestLookup {
 //
 // Nothing is carried on the previous request's word alone. Each file must
 // still be expired by its manifest: its last event before the oldest retained
-// base backup's start. A file requested as dangling is not carried at all
-// (RequestDanglingIndexEntries finds it again while it is), nor is one whose
-// manifest is gone: either may be shipped again, and a request carried over
-// it would have the archiver drop, and this pass delete, a file recovery
-// needs.
+// base backup's start, and its transactions held by every retained base
+// backup's known anchor (AnchorsHold). A file requested as dangling is not
+// carried at all (RequestDanglingIndexEntries finds it again while it is), nor
+// is one whose manifest is gone: either may be shipped again, and a request
+// carried over it would have the archiver drop, and this pass delete, a file
+// recovery needs.
 func (plan *RetentionPlan) CarryRequest(
 	ctx context.Context, previous RetentionRequest, archived []ArchivedBinlog, index *ArchiveIndex,
 	lookup ManifestLookup,
@@ -267,7 +284,8 @@ func (plan *RetentionPlan) CarryRequest(
 			if err != nil {
 				return err
 			}
-			if !found || meta.LastEventTime.IsZero() || !meta.LastEventTime.Before(plan.Retained) {
+			if !found || meta.LastEventTime.IsZero() || !meta.LastEventTime.Before(plan.Retained) ||
+				!plan.AnchorsHold(meta) {
 				continue
 			}
 			if index.Lists(uuid, name) {
