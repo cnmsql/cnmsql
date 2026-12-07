@@ -46,8 +46,11 @@ type ArchivedBinlog struct {
 // ManifestReader reads the per-file manifest of an archived binlog.
 type ManifestReader func(ctx context.Context, keys BinlogKeys) (BinlogMetadata, error)
 
-// ExpiredBinlogs returns the archived files whose last event predates horizon,
-// reading as few manifests as it can.
+// ExpiredBinlogs returns the archived files whose last event predates horizon
+// and whose manifest held accepts, reading as few manifests as it can. held is
+// RetentionPlan.AnchorsHold: a file ending before the horizon stays while a
+// retained base backup's anchor lacks its transactions. A nil held judges by
+// the horizon alone.
 //
 // A file is uploaded after its last event was written, so only the files
 // uploaded before the horizon can have expired, and the listing already says
@@ -62,17 +65,25 @@ type ManifestReader func(ctx context.Context, keys BinlogKeys) (BinlogMetadata, 
 // manifest the search reads that carries no last-event time counts as not
 // expired, which keeps that file and the files after it.
 //
+// The anchors keep the search sound: a server writes its transactions in
+// order, so the files an anchor holds are a prefix of the server's sequence
+// too, and a file one of them lacks keeps the files after it.
+//
 // A file the listing gives no upload time for, or whose name has no sequence,
 // is judged by its own manifest.
 func ExpiredBinlogs(
 	ctx context.Context, read ManifestReader, files []ArchivedBinlog, horizon time.Time,
+	held func(BinlogMetadata) bool,
 ) ([]ArchivedBinlog, error) {
 	expiredAt := func(f ArchivedBinlog) (bool, error) {
 		meta, err := read(ctx, f.Keys)
 		if err != nil {
 			return false, err
 		}
-		return !meta.LastEventTime.IsZero() && meta.LastEventTime.Before(horizon), nil
+		if meta.LastEventTime.IsZero() || !meta.LastEventTime.Before(horizon) {
+			return false, nil
+		}
+		return held == nil || held(meta), nil
 	}
 
 	type sequenced struct {

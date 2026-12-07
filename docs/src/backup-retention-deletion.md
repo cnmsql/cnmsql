@@ -236,8 +236,35 @@ base backup.
 
 #### Finding the expired binlogs
 
-A binlog expires when its last event predates the horizon. The pass finds those
-files from two clues and deletes a file only when both agree:
+A binlog expires when its last event predates the horizon and every retained
+base backup already holds its transactions. The second condition matters for a
+backup taken on a lagging replica (the default `prefer-standby` target picks
+any Ready replica). Its data stops at the replica's position, which can be
+minutes behind the primary when the backup starts, so the binlogs between that
+position and the start time end before the horizon and yet recovery from that
+backup replays them. The pass compares each candidate file's GTIDs, from its
+manifest, with the anchor of every retained base backup: the anchor in an
+object-store backup's `metadata.json`, or a volume snapshot Backup's
+`status.endGTID`. The file stays while any anchor lacks one of its
+transactions:
+
+- **MySQL**: the anchor's GTID set must contain the file's. Transactions the
+  archive records as disowned (a dead branch, see the index's fork records) are
+  left out of the file's set first, since no later anchor holds them and
+  recovery never replays them.
+- **MariaDB**: in every replication domain the file holds, the anchor's
+  sequence number must have reached the file's highest one.
+
+When the comparison cannot be made, the file is judged by the horizon alone.
+This happens for a backup with no recorded anchor (a backup written before
+anchors were recorded, or a cold snapshot that completed without one), for an
+anchor that does not parse, and for a manifest that records no GTIDs. Expiry
+never stalls waiting for an anchor. A request carried over from an earlier pass
+is held to the same anchors, so the archiver is never asked to drop a file a
+retained backup still needs.
+
+The time condition is checked from two clues, and a file counts as behind the
+horizon only when both agree:
 
 - **When the file was uploaded**, which the listing gives for free. A file is
   uploaded after its last event was written, so only files uploaded more than
@@ -248,6 +275,9 @@ files from two clues and deletes a file only when both agree:
   considered, in each server's sequence order, the expired ones come first, so
   the pass searches for where they end instead of reading every manifest. This
   also covers a store whose clock runs behind and makes recent files look old.
+  The anchor check runs on the same manifests during the search: a server
+  writes its transactions in order, so the files an anchor holds also come
+  first, and the search reads no more manifests than before.
 
 The upload time errs towards keeping: a binlog uploaded long after it was
 written (a backlog, or a drain after a failover) stays until the horizon passes
