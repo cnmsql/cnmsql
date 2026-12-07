@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -184,5 +185,33 @@ func TestPoolerMonitorAccountWaitsForPrimary(t *testing.T) {
 	if err := r.Get(context.Background(), types.NamespacedName{Namespace: "default",
 		Name: scheduledTestCluster + "-pooler-monitor"}, &corev1.Secret{}); err != nil {
 		t.Errorf("monitor Secret must exist before the Deployment mounts it: %v", err)
+	}
+}
+
+func TestPasswordFingerprint(t *testing.T) {
+	fp, err := newPasswordFingerprint("s3cret")
+	if err != nil {
+		t.Fatalf("newPasswordFingerprint: %v", err)
+	}
+	if strings.Contains(fp, "s3cret") {
+		t.Fatalf("fingerprint %q reveals the password", fp)
+	}
+	if !passwordFingerprintMatches(fp, "s3cret") {
+		t.Fatalf("fingerprint %q does not match its password", fp)
+	}
+	if passwordFingerprintMatches(fp, "other") {
+		t.Fatalf("fingerprint %q matches another password", fp)
+	}
+	again, err := newPasswordFingerprint("s3cret")
+	if err != nil {
+		t.Fatalf("newPasswordFingerprint: %v", err)
+	}
+	if again == fp {
+		t.Fatalf("two fingerprints of one password share a salt: %q", fp)
+	}
+	for _, bad := range []string{"", "0123456789abcdef", "pbkdf2-sha256$zz$00", fp + "$x", "md5" + fp[len(passwordFingerprintScheme):]} {
+		if passwordFingerprintMatches(bad, "s3cret") {
+			t.Fatalf("malformed fingerprint %q matched", bad)
+		}
 	}
 }
