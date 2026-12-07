@@ -619,7 +619,12 @@ recovery primary. It can block obvious failures, such as a `targetGTID` beyond
   binary logs from the oldest retained backup's `startedAt`, so the binary logs
   between that backup's anchor and its start can be expired while it is
   retained. A recovery from that backup then fails with `ErrArchiveGap`.
-  Take base backups from the primary, or from a replica with no lag.
+  This needs a replica further behind than the backup takes to run, or any lag
+  for a volume snapshot. Backups default to `target: prefer-standby`, which
+  picks any Ready replica, and a replica is Ready however far behind it is
+  unless `spec.replication.maxReadyLag` is set. To avoid it, set
+  `maxReadyLag`, so that a lagging replica is not Ready and is not chosen, or
+  set the backup target to `primary`.
 - **Stale reads can let a demoted primary write the index once.** On a store
   without read-after-write consistency (Swift, some S3-compatible stores), the
   generation fence can read an old index and let a demoted primary overwrite
