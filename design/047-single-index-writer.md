@@ -113,8 +113,12 @@ The operator stops writing the index. Each pass it writes
 `<cluster>/binlogs/_retention.json`:
 
 ```json
-{"requestedAt": "...", "binlogs": {"<server uuid>": ["binlog.000123", ...]}}
+{"requestedAt": "...", "binlogs": {"<server uuid>": ["binlog.000123", ...]},
+ "dangling": {"<server uuid>": ["binlog.000130"]}}
 ```
+
+`dangling` names the files of `binlogs` requested because their manifest is
+gone rather than because they expired.
 
 It lists, rebuilt every pass, the files the index should drop:
 
@@ -130,11 +134,27 @@ the other segments then), drops those entries on its next write (a segment
 left empty goes, fork record included, as `rewriteIndex` did) and writes.
 
 The operator deletes an expired file, or one the previous request named, only
-once the index it reads no longer lists it. A stale read of the index lists
+once the index it reads no longer lists it. A file the previous request named
+is carried over, kept requested or deleted, only while its manifest still says
+it expired (its last event before the oldest retained base backup's start). A
+dangling one is never carried: the next pass finds it dangling again or not at
+all. Without that check, a file requested once as dangling and shipped again
+since would stay requested forever, and be deleted while recovery needs it. A stale read of the index lists
 more, so it only delays a delete; it never deletes a file the index still
 references. The cost is that an expired binlog is deleted one retention pass
 (an hour) after it expired. The request is only written when it changed. A
 stale read of it by the archiver only delays the drop.
+
+The archiver acts on what the request says about its own segment. An expired
+file it still has on disk is retired: never listed or shipped again, so it
+cannot come back between two writes (where retention, which deletes a file
+the index does not list, would delete it under a listed entry). A dangling
+one is proven again against the store and shipped again if its manifest is
+gone; it stays out of the index while the request names it, and is listed
+again once retention, finding its manifest back, withdraws it. The retired set
+lives in the archiver process: one restarted while mysqld still holds an
+expired file the store no longer has ships it again, and retention expires it
+again later.
 
 With no archiver running (no writable primary), nothing applies the request,
 so no binlog is deleted. Base and logical backups still expire. This is the
@@ -145,7 +165,13 @@ Retention already does not run while `status.currentPrimary` is empty.
 
 `recordDisowned` writes `<cluster>/binlogs/_disowned.json`, an
 `ArchiveDisowned`: the union of the copy it read and of every completed
-Backup currently judged dead (not only the newly dead ones). Because it is
+Backup currently judged dead (not only the newly dead ones), less, on MySQL,
+what the writable primary's `gtid_executed` holds. The archiver retracts a
+transaction from `index.Disowned` once the surviving timeline holds it (an
+instance that held it was promoted after all); a record that kept it would put
+it back into every reader's view and refuse backups the timeline holds whole.
+The record is written when a Backup is newly judged dead, and when one judged
+dead before is on the surviving timeline again. Because it is
 rebuilt from the Backups each time, a stale read only loses a branch whose
 Backup was deleted before the archiver merged it, and that branch then has no
 backup left to refuse.

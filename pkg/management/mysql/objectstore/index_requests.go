@@ -58,6 +58,35 @@ type RetentionRequest struct {
 	RequestedAt time.Time `json:"requestedAt"`
 	// Binlogs maps a segment's server UUID to the file basenames to drop.
 	Binlogs map[string][]string `json:"binlogs,omitempty"`
+	// Dangling names the files of Binlogs requested because their manifest is
+	// gone, not because they expired. The archiver that wrote such a file and
+	// still has it ships it again instead of retiring it, and retention never
+	// carries one into its next request: the next pass finds it dangling again
+	// or not at all. A request without the field (written before it existed)
+	// names expired files only.
+	Dangling map[string][]string `json:"dangling,omitempty"`
+}
+
+// Names reports whether the request names a file of a segment.
+func (r RetentionRequest) Names(serverUUID, name string) bool {
+	return slices.Contains(r.Binlogs[serverUUID], name)
+}
+
+// IsDangling reports whether the request names a file because its manifest
+// is gone.
+func (r RetentionRequest) IsDangling(serverUUID, name string) bool {
+	return slices.Contains(r.Dangling[serverUUID], name)
+}
+
+// AddDangling names one file of a segment whose manifest is gone, once.
+func (r *RetentionRequest) AddDangling(serverUUID, name string) {
+	r.Add(serverUUID, name)
+	if r.Dangling == nil {
+		r.Dangling = map[string][]string{}
+	}
+	if !slices.Contains(r.Dangling[serverUUID], name) {
+		r.Dangling[serverUUID] = append(r.Dangling[serverUUID], name)
+	}
 }
 
 // Empty reports whether the request names no file.

@@ -118,6 +118,10 @@ func (r *ClusterReconciler) judgeBackups(ctx context.Context, cluster *mysqlv1al
 	}
 	var verdicts []verdict
 	var newlyDead []verdict
+	// A Backup judged dead before and on the surviving timeline now: an
+	// instance that held its transactions was promoted after all, and the
+	// record must let them go.
+	revived := false
 	for i := range backups.Items {
 		b := &backups.Items[i]
 		if b.Spec.Cluster.Name != cluster.Name || b.Status.Phase != mysqlv1alpha1.BackupPhaseCompleted ||
@@ -131,11 +135,15 @@ func (r *ClusterReconciler) judgeBackups(ctx context.Context, cluster *mysqlv1al
 			continue
 		}
 		verdicts = append(verdicts, verdict{b, dead})
-		if !dead.empty() && !apimeta.IsStatusConditionTrue(b.Status.Conditions, mysqlv1alpha1.ConditionDeadBranch) {
+		wasDead := apimeta.IsStatusConditionTrue(b.Status.Conditions, mysqlv1alpha1.ConditionDeadBranch)
+		if !dead.empty() && !wasDead {
 			newlyDead = append(newlyDead, verdict{b, dead})
 		}
+		if dead.empty() && wasDead {
+			revived = true
+		}
 	}
-	if len(newlyDead) > 0 {
+	if len(newlyDead) > 0 || revived {
 		// Every dead Backup, not only the new ones: the record is rebuilt from
 		// them, so a stale copy read before the write loses nothing a Backup
 		// still holds.
@@ -151,7 +159,13 @@ func (r *ClusterReconciler) judgeBackups(ctx context.Context, cluster *mysqlv1al
 			return
 		}
 		merged.gtidSet = union
-		if err := r.recordDisowned(ctx, cluster, merged); err != nil {
+		held := primaryGTID
+		if mariadb {
+			// MariaDB positions say nothing about which branch a sequence was
+			// written on; the archiver never retracts a MariaDB record either.
+			held = ""
+		}
+		if err := r.recordDisowned(ctx, cluster, merged, held); err != nil {
 			// The Backups are marked only once the archive knows, so the next pass
 			// retries both.
 			log.Error(err, "Could not record dead-branch backups in the archive")
@@ -172,9 +186,21 @@ func writableStatus(status *webserver.Status) bool {
 // (objectstore.DisownedRecordKey). The primary's archiver is the index's only
 // writer (design 047): it merges the record into the index's Disowned set,
 // and readers that judge recovery points merge it themselves meanwhile.
-func (r *ClusterReconciler) recordDisowned(ctx context.Context, cluster *mysqlv1alpha1.Cluster, dead deadBranch) error {
+//
+// held is the writable primary's gtid_executed (MySQL; empty on MariaDB).
+// What it holds is not disowned: the archiver retracts it from the index
+// (forkRetractor), and a record that kept it would put it back into every
+// reader's view, refusing backups the surviving timeline holds whole.
+func (r *ClusterReconciler) recordDisowned(
+	ctx context.Context, cluster *mysqlv1alpha1.Cluster, dead deadBranch, held string,
+) error {
 	fold := func(record *objectstore.ArchiveDisowned) (bool, error) {
-		return objectstore.MergeDisowned(record, &objectstore.ArchiveDisowned{GTIDSet: dead.gtidSet, Ranges: dead.ranges})
+		retracted, err := retractHeld(record, held)
+		if err != nil {
+			return false, err
+		}
+		grew, err := objectstore.MergeDisowned(record, &objectstore.ArchiveDisowned{GTIDSet: dead.gtidSet, Ranges: dead.ranges})
+		return retracted || grew, err
 	}
 	if r.updateDisownedRecord != nil {
 		return r.updateDisownedRecord(ctx, cluster, fold)
@@ -194,6 +220,24 @@ func (r *ClusterReconciler) recordDisowned(ctx context.Context, cluster *mysqlv1
 		return err
 	}
 	return osClient.PutJSON(ctx, store.Bucket, key, &record)
+}
+
+// retractHeld removes from a dead-branch record's GTID set what held holds,
+// and reports whether it removed anything.
+func retractHeld(record *objectstore.ArchiveDisowned, held string) (bool, error) {
+	if held == "" || record.GTIDSet == "" {
+		return false, nil
+	}
+	kept, err := replication.DifferenceGTIDStrings(record.GTIDSet, held)
+	if err != nil {
+		return false, fmt.Errorf("retracting held transactions from the dead-branch record: %w", err)
+	}
+	unchanged, err := replication.GTIDContains(kept, record.GTIDSet)
+	if err != nil || unchanged {
+		return false, err
+	}
+	record.GTIDSet = kept
+	return true, nil
 }
 
 // setDeadBranchCondition records a Backup's verdict, warning on the Cluster

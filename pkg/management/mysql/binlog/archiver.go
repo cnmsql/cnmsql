@@ -110,6 +110,10 @@ type Archiver struct {
 	request     objectstore.RetentionRequest
 	disowned    objectstore.ArchiveDisowned
 	refreshedAt time.Time
+	// retired holds this segment's files retention expired, with their GTID
+	// sets: they left the index for good, and the archiver neither lists nor
+	// ships them again while they stay on disk (see notePosted).
+	retired map[string]string
 	// skipCovered makes the primary leave out the binlogs whose transactions
 	// the archive already holds (see archiveCovers). covered memoizes the scan
 	// of the files left out, which are judged again on every pass: the
@@ -219,6 +223,7 @@ func NewArchiver(opts ArchiverOptions) (*Archiver, error) {
 		forks:         opts.Forks,
 		authority:     opts.Authority,
 		verified:      make(map[string]archivedStamp),
+		retired:       make(map[string]string),
 		deferredScans: make(map[string]scannedStamp),
 
 		skipCovered: opts.SkipCovered,
@@ -363,11 +368,21 @@ func (a *Archiver) archivePending(
 	defer func() { result.ForkCheck = pass.report }()
 	archivable := Archivable(logs)
 	a.forgetCovered(archivable)
+	a.forgetRetired(archivable)
 	for _, l := range archivable {
 		select {
 		case <-ctx.Done():
 			return result, ctx.Err()
 		default:
+		}
+
+		if gtids, ok := a.retired[l.Name]; ok {
+			// Expired and out of the index: nothing to ship or list. The purge
+			// gate may still recycle it, once replicas applied it.
+			if gtids != "" {
+				result.Files = append(result.Files, ArchivedFile{Name: l.Name, GTIDSet: gtids})
+			}
+			continue
 		}
 
 		meta, archived, deferred, err := a.archiveFile(ctx, bucket, l, allow)
@@ -408,7 +423,7 @@ func (a *Archiver) archivePending(
 		// out of the primary's index, which the check against it catches.
 		advanced := archived || covered.String() != priorCovered ||
 			(status.FirstGTID == "" && meta.FirstGTID != "") ||
-			(pass.primary && !a.index.Lists(a.serverUUID, l.Name))
+			(pass.primary && !a.index.Lists(a.serverUUID, l.Name) && !a.request.Names(a.serverUUID, l.Name))
 
 		result.LastArchivedBinlog = l.Name
 		if meta.LastGTID != "" {
@@ -422,8 +437,15 @@ func (a *Archiver) archivePending(
 		if status.FirstGTID == "" && meta.FirstGTID != "" {
 			status.FirstGTID = meta.FirstGTID
 		}
-		status.LastArchivedBinlog = result.LastArchivedBinlog
-		status.LastArchivedGTID = result.LastArchivedGTID
+		// The status names the segment's newest file, which the primary's
+		// catch-up walks to (see catchUp): an older file shipped again (one
+		// retention found dangling) must not move it back.
+		if !olderBinlog(l.Name, status.LastArchivedBinlog) {
+			status.LastArchivedBinlog = l.Name
+			if meta.LastGTID != "" {
+				status.LastArchivedGTID = meta.LastGTID
+			}
+		}
 		status.CoveredGTIDSet = result.CoveredGTIDSet
 		if !advanced {
 			continue
@@ -644,8 +666,13 @@ func (a *Archiver) updateIndex(
 	ctx context.Context, status objectstore.ArchiveStatus, file objectstore.BinlogMetadata, pass *forkPass,
 ) error {
 	err := a.writeIndex(ctx, pass.generation, func(index *objectstore.ArchiveIndex) (bool, error) {
-		if err := a.foldFile(index, status, file); err != nil {
-			return false, err
+		// A file the request names stays out until retention withdraws it:
+		// listed again, the next write would drop it, and retention deletes a
+		// file only in the moments the index does not list it.
+		if !a.request.Names(a.serverUUID, file.BinlogName) {
+			if err := a.foldFile(index, status, file); err != nil {
+				return false, err
+			}
 		}
 		if pass.generation > index.Generation {
 			index.Generation = pass.generation
@@ -684,8 +711,14 @@ func (a *Archiver) loadIndex(ctx context.Context) error {
 	if _, err := a.catchUp(ctx, &index, true); err != nil {
 		return err
 	}
+	// What the operator posted is read with the index, so the first pass of a
+	// writable stretch already leaves out the files retention asked to drop.
+	request, record, err := a.readPosted(ctx)
+	if err != nil {
+		return err
+	}
 	a.index, a.indexStored = &index, exists
-	a.refreshedAt = time.Time{}
+	a.notePosted(request, record)
 	return nil
 }
 
@@ -783,23 +816,91 @@ func (a *Archiver) refresh(ctx context.Context, index *objectstore.ArchiveIndex)
 	if !a.refreshedAt.IsZero() && a.now().Sub(a.refreshedAt) < indexRefresh {
 		return false, nil
 	}
-	bucket := a.objectStore.Bucket
-	var request objectstore.RetentionRequest
-	if _, err := a.store.GetJSONIfExists(ctx, bucket,
-		objectstore.RetentionRequestKey(a.objectStore, a.clusterName), &request); err != nil {
-		return false, fmt.Errorf("binlog: reading retention request: %w", err)
-	}
-	var record objectstore.ArchiveDisowned
-	if _, err := a.store.GetJSONIfExists(ctx, bucket,
-		objectstore.DisownedRecordKey(a.objectStore, a.clusterName), &record); err != nil {
-		return false, fmt.Errorf("binlog: reading dead-branch record: %w", err)
+	request, record, err := a.readPosted(ctx)
+	if err != nil {
+		return false, err
 	}
 	caught, err := a.catchUp(ctx, index, false)
 	if err != nil {
 		return false, err
 	}
-	a.request, a.disowned, a.refreshedAt = request, record, a.now()
+	a.notePosted(request, record)
 	return caught, nil
+}
+
+// readPosted reads the retention request and the dead-branch record the
+// operator posted for the index.
+func (a *Archiver) readPosted(ctx context.Context) (objectstore.RetentionRequest, objectstore.ArchiveDisowned, error) {
+	bucket := a.objectStore.Bucket
+	var request objectstore.RetentionRequest
+	if _, err := a.store.GetJSONIfExists(ctx, bucket,
+		objectstore.RetentionRequestKey(a.objectStore, a.clusterName), &request); err != nil {
+		return request, objectstore.ArchiveDisowned{}, fmt.Errorf("binlog: reading retention request: %w", err)
+	}
+	var record objectstore.ArchiveDisowned
+	if _, err := a.store.GetJSONIfExists(ctx, bucket,
+		objectstore.DisownedRecordKey(a.objectStore, a.clusterName), &record); err != nil {
+		return request, record, fmt.Errorf("binlog: reading dead-branch record: %w", err)
+	}
+	return request, record, nil
+}
+
+// notePosted adopts what the operator posted (see readPosted), and acts on
+// what the request says about this segment's own files:
+//
+//   - an expired file is retired: it never comes back to the index, and is not
+//     shipped again once retention deleted it, while mysqld keeps it on disk;
+//   - a dangling one (its manifest is gone) is proven again against the store
+//     on the next pass, which ships it again if it is still on disk. Retention
+//     withdraws it once its manifest is back, and the next pass lists it.
+func (a *Archiver) notePosted(request objectstore.RetentionRequest, record objectstore.ArchiveDisowned) {
+	a.request, a.disowned, a.refreshedAt = request, record, a.now()
+	for _, name := range request.Binlogs[a.serverUUID] {
+		stamp, proven := a.verified[name]
+		delete(a.verified, name)
+		if request.IsDangling(a.serverUUID, name) {
+			// A request written before retention told the two apart may have
+			// retired it: a dangling file is shipped again, not retired.
+			delete(a.retired, name)
+			continue
+		}
+		if _, ok := a.retired[name]; ok {
+			continue
+		}
+		// The GTID set lets the purge gate recycle the file; one never proven
+		// in this process is left to mysqld's own expiry.
+		gtids := ""
+		if proven {
+			gtids = stamp.meta.GTIDSet
+		}
+		a.retired[name] = gtids
+	}
+}
+
+// forgetRetired drops the retired files that are no longer on disk.
+func (a *Archiver) forgetRetired(listed []BinaryLog) {
+	if len(a.retired) == 0 {
+		return
+	}
+	present := make(map[string]struct{}, len(listed))
+	for _, l := range listed {
+		present[l.Name] = struct{}{}
+	}
+	for name := range a.retired {
+		if _, ok := present[name]; !ok {
+			delete(a.retired, name)
+		}
+	}
+}
+
+// olderBinlog reports whether binlog name comes before than in sequence.
+func olderBinlog(name, than string) bool {
+	n, err := ParseSequence(name)
+	if err != nil {
+		return false
+	}
+	t, err := ParseSequence(than)
+	return err == nil && n < t
 }
 
 // applyRequests applies the retention request and the dead-branch record last
