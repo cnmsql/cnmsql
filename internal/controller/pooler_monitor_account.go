@@ -18,9 +18,13 @@ package controller
 
 import (
 	"context"
+	"crypto/pbkdf2"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -48,6 +52,17 @@ const (
 	// of the password last applied on the primary, so a steady state sends no
 	// SQL and a password edited by hand is applied again.
 	poolerMonitorAppliedAnnotation = "mysql.cnmsql.co/pooler-monitor-applied"
+
+	// passwordFingerprintScheme prefixes a fingerprint made by
+	// newPasswordFingerprint. An annotation without it (written by an earlier
+	// version) never matches, so the account is applied once more.
+	passwordFingerprintScheme = "pbkdf2-sha256"
+	// passwordFingerprintIterations is low for a stored password hash: the
+	// fingerprint only sits on the Secret that holds the password itself, and
+	// it is checked on every Pooler reconcile.
+	passwordFingerprintIterations = 4096
+	passwordFingerprintSaltLen    = 16
+	passwordFingerprintKeyLen     = 16
 
 	// poolerMonitorEnabledKey in the monitor Secret is "true" while the account
 	// is known to exist on the primary with the Secret's password, "false"
@@ -139,14 +154,14 @@ func (r *PoolerReconciler) reconcilePoolerMonitorAccount(
 	if password == "" {
 		return fmt.Errorf("secret %s has no password", key.Name)
 	}
-	fingerprint := passwordFingerprint(password)
-	applied := secret.Annotations[poolerMonitorAppliedAnnotation] == fingerprint &&
-		string(secret.Data[poolerMonitorEnabledKey]) == poolerMonitorEnabled
+	current := secret.Annotations[poolerMonitorAppliedAnnotation]
+	matches := passwordFingerprintMatches(current, password)
+	applied := matches && string(secret.Data[poolerMonitorEnabledKey]) == poolerMonitorEnabled
 	if !r.monitorCheckDue(cluster.UID, applied && !secretCreated) {
 		return nil
 	}
 
-	err := r.applyPoolerMonitorAccount(ctx, control, cluster, secret, password, fingerprint, applied)
+	err := r.applyPoolerMonitorAccount(ctx, control, cluster, secret, password, matches, applied)
 	r.markMonitorChecked(cluster.UID, err != nil)
 	return err
 }
@@ -155,7 +170,7 @@ func (r *PoolerReconciler) reconcilePoolerMonitorAccount(
 // re-passwords it when needed, and records the result on the Secret.
 func (r *PoolerReconciler) applyPoolerMonitorAccount(
 	ctx context.Context, control PoolerControlClient, cluster *mysqlv1alpha1.Cluster,
-	secret *corev1.Secret, password, fingerprint string, applied bool,
+	secret *corev1.Secret, password string, matches, applied bool,
 ) error {
 	primary := cluster.Status.CurrentPrimary
 	users, err := control.ListUsers(ctx, cluster, primary)
@@ -172,7 +187,7 @@ func (r *PoolerReconciler) applyPoolerMonitorAccount(
 	if exists && applied {
 		return nil
 	}
-	if !exists || secret.Annotations[poolerMonitorAppliedAnnotation] != fingerprint {
+	if !exists || !matches {
 		// CREATE USER IF NOT EXISTS leaves an existing account alone, so the
 		// ALTER after it is what sets the password in every case.
 		if err := control.CreateUser(ctx, cluster, primary, user.CreateUserRequest{
@@ -191,6 +206,15 @@ func (r *PoolerReconciler) applyPoolerMonitorAccount(
 			return fmt.Errorf("alter %s on %s: %w", poolerMonitorUser, primary, err)
 		}
 		logf.FromContext(ctx).Info("Applied the pooler monitor account", "primary", primary)
+	}
+	// Keep a fingerprint that still matches: each new one has a fresh salt, so
+	// recomputing it would rewrite the Secret on every check.
+	fingerprint := secret.Annotations[poolerMonitorAppliedAnnotation]
+	if !matches {
+		var err error
+		if fingerprint, err = newPasswordFingerprint(password); err != nil {
+			return err
+		}
 	}
 	return r.setPoolerMonitorSecretState(ctx, secret, poolerMonitorEnabled, fingerprint)
 }
@@ -255,9 +279,44 @@ func (r *PoolerReconciler) markMonitorChecked(cluster types.UID, failed bool) {
 	r.monitorChecked[cluster] = poolerMonitorCheck{at: r.clock(), failed: failed}
 }
 
-// passwordFingerprint identifies a password without revealing it. It is only
-// stored on the Secret that holds the password itself.
-func passwordFingerprint(password string) string {
-	sum := sha256.Sum256([]byte(password))
-	return hex.EncodeToString(sum[:8])
+// newPasswordFingerprint identifies a password without revealing it, as
+// "pbkdf2-sha256$<salt>$<key>" with a random salt. It is only stored on the
+// Secret that holds the password itself.
+func newPasswordFingerprint(password string) (string, error) {
+	salt := make([]byte, passwordFingerprintSaltLen)
+	if _, err := rand.Read(salt); err != nil {
+		return "", err
+	}
+	key, err := derivePasswordFingerprint(password, salt)
+	if err != nil {
+		return "", err
+	}
+	return passwordFingerprintScheme + "$" + hex.EncodeToString(salt) + "$" + hex.EncodeToString(key), nil
+}
+
+// passwordFingerprintMatches reports whether fingerprint, as made by
+// newPasswordFingerprint, is one of password. A malformed or legacy
+// fingerprint never matches.
+func passwordFingerprintMatches(fingerprint, password string) bool {
+	parts := strings.Split(fingerprint, "$")
+	if len(parts) != 3 || parts[0] != passwordFingerprintScheme {
+		return false
+	}
+	salt, err := hex.DecodeString(parts[1])
+	if err != nil || len(salt) != passwordFingerprintSaltLen {
+		return false
+	}
+	want, err := hex.DecodeString(parts[2])
+	if err != nil || len(want) != passwordFingerprintKeyLen {
+		return false
+	}
+	got, err := derivePasswordFingerprint(password, salt)
+	if err != nil {
+		return false
+	}
+	return subtle.ConstantTimeCompare(got, want) == 1
+}
+
+func derivePasswordFingerprint(password string, salt []byte) ([]byte, error) {
+	return pbkdf2.Key(sha256.New, password, salt, passwordFingerprintIterations, passwordFingerprintKeyLen)
 }
