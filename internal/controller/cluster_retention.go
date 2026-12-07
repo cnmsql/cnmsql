@@ -159,7 +159,8 @@ func (r *ClusterReconciler) reconcileObjectStoreRetention(
 			"archivedBinlogs", len(binlogKeys))
 	}
 
-	plan, err := planRetention(ctx, binlogClient, *binlogStore, backups, snapshots, archived, index, cutoff)
+	mariadb := cluster.ResolvedFlavor() == mysqlv1alpha1.FlavorMariaDB
+	plan, err := planRetention(ctx, binlogClient, *binlogStore, backups, snapshots, archived, index, cutoff, mariadb)
 	if err != nil {
 		return err
 	}
@@ -252,6 +253,7 @@ func (r *ClusterReconciler) snapshotRetentionEntries(
 			BackupName:  b.Name,
 			StartedAt:   b.Status.StartedAt.Time,
 			CompletedAt: b.Status.StoppedAt.Time,
+			AnchorGTID:  b.Status.EndGTID,
 		})
 	}
 	return entries, nil
@@ -325,18 +327,23 @@ func listArchive(
 // backup, so manifests are only read once a backup did expire and there is an
 // index to reflect the deletions in; most passes expire nothing and read
 // none. A pass that does reads a dozen per server, not one per file (see
-// objectstore.ExpiredBinlogs).
+// objectstore.ExpiredBinlogs). A file behind the horizon is kept while a
+// retained base backup's anchor lacks its transactions: one taken on a
+// lagging replica anchors before it started.
 func planRetention(
 	ctx context.Context, storeClient *objectstore.Client, store mysqlv1alpha1.S3ObjectStore,
 	backups []objectstore.BackupEntry, snapshots []objectstore.SnapshotEntry,
-	archived []objectstore.ArchivedBinlog, index *objectstore.ArchiveIndex, cutoff time.Time,
+	archived []objectstore.ArchivedBinlog, index *objectstore.ArchiveIndex, cutoff time.Time, mariadb bool,
 ) (objectstore.RetentionPlan, error) {
 	plan := objectstore.PlanRetentionWithSnapshots(backups, snapshots, cutoff)
+	// Set before anything returns: CarryRequest holds carried files to the
+	// anchors too.
+	plan.Covers = objectstore.NewAnchorCovers(mariadb, index)
 	if plan.Horizon.IsZero() || index == nil {
 		return plan, nil
 	}
 	expired, err := objectstore.ExpiredBinlogs(
-		ctx, objectstore.ReadBinlogManifests(storeClient, store.Bucket), archived, plan.Horizon)
+		ctx, objectstore.ReadBinlogManifests(storeClient, store.Bucket), archived, plan.Horizon, plan.AnchorsHold)
 	if err != nil {
 		return objectstore.RetentionPlan{}, err
 	}
