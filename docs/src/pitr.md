@@ -158,6 +158,15 @@ primary, and reads them from there when it returns instead of being re-cloned.
 PITR is unaffected either way: recovery replays from the archive, not from
 local logs.
 
+The gate is safe to turn on for production clusters, on MySQL and MariaDB, with
+asynchronous replication or Group Replication. Its checks fail closed: an
+archiving pass that hits any error purges nothing, and so does a primary that
+has no view of the Cluster yet. Only the current primary purges, and only once
+`status.currentPrimary` names it, so a just-promoted or demoted instance never
+does. New and re-initialised instances are cloned from a running instance,
+never from an older backup or VolumeSnapshot, so they never need a binlog the
+primary has already purged.
+
 The primary reads the other instances' positions from
 `status.gtidExecutedByInstance`, which the operator refreshes at least every
 five minutes, so purging trails writes by about that much. Which instances

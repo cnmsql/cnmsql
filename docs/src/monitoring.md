@@ -269,10 +269,11 @@ spec:
 
 `log_slow_verbosity`, `log_slow_extra`, `log_queries_not_using_indexes`,
 `log_slow_admin_statements`, `min_examined_row_limit` and `log_slow_rate_limit`
-work the same way. Like any change to `spec.mysql.parameters`, changing one
-of them restarts the instances one at a time, replicas first. To apply it to
-the running servers before their restart, run `kubectl cnmsql reload` (see
-[Reload MySQL parameters](./operations.md#reload-mysql-parameters)).
+work the same way. They are all dynamic, so the operator applies a change to
+the running servers with `SET GLOBAL` and does not restart the instances (see
+[Reload MySQL parameters](./operations.md#reload-mysql-parameters)). Removing
+one of them from the spec restarts the instances one at a time, replicas
+first.
 
 ### Reading it
 

@@ -33,6 +33,28 @@ Instance logs:
 kubectl logs pod/<cluster>-1 -c manager
 ```
 
+## Collect a diagnostic bundle
+
+To hand the state to someone else, the plugin collects it into a timestamped
+ZIP file:
+
+```bash
+kubectl cnmsql report cluster <cluster>        # report_cluster_<cluster>_<ts>.zip
+kubectl cnmsql report cluster <cluster> -l     # also include Pod logs
+kubectl cnmsql report operator                 # report_operator_<ts>.zip
+```
+
+`report cluster` saves the Cluster's manifests, its Poolers, and each instance
+manager's live `/status` under `status/`. An instance that cannot be reached is
+saved with its error, and `--timeout` bounds the wait. `report operator` saves
+the operator's manifests and the cnmsql CRDs, so you can check that the
+installed CRDs match the operator release. It looks for the operator in the
+current namespace first and then in the whole cluster, unless `-n` is given.
+
+Secrets and ConfigMaps are redacted (keys kept, values blanked) and webhook CA
+bundles are obfuscated. `report operator -S` turns redaction off; only use it
+when you know where the file goes.
+
 ## Cluster is not Ready
 
 Check:

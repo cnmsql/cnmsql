@@ -223,7 +223,7 @@ These need no action, but change what you see:
   reported in the `ParametersAppliedAtRuntime` and `ParametersRequireRestart`
   events. A parameter applied at runtime and then removed from the spec still
   needs a restart to take its old value back, and the operator does that
-  restart. See [design 043](https://github.com/cnmsql/cnmsql/blob/main/design/043-online-parameter-changes.md).
+  restart. See [design 043](https://github.com/cnmsql/cnmsql/blob/main/design/043-runtime-parameter-changes.md).
 - **Semi-sync clusters report a `SemiSyncDegraded` condition** when the primary
   has run without replica acknowledgements for
   `spec.mysql.semiSync.degradedAfterSeconds` (10 by default). Alerts on

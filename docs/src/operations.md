@@ -352,23 +352,42 @@ Under the hood the command appends the instance to the Cluster's `cnmsql.cnmsql.
 
 ## Reload MySQL parameters
 
-After you change `spec.mysql.parameters`, apply dynamic parameters without
-restarting:
-
-```bash
-kubectl cnmsql reload cluster-sample
-```
-
-This connects to each instance over mTLS and issues the equivalent of reloading
-the running configuration. Parameters that require a restart are noted and need a
-follow-up rolling restart.
-
 Update parameters:
 
 ```bash
 kubectl patch cluster cluster-sample --type merge -p \
   '{"spec":{"mysql":{"parameters":{"require_secure_transport":"ON"}}}}'
 ```
+
+The operator applies the change itself. It first tries each changed parameter
+with `SET GLOBAL` on every ready instance. A parameter the server accepts is
+applied without a restart. A parameter the server refuses (a read-only
+variable, or a value it rejects) is applied with a rolling restart, replicas
+first, primary last through a switchover. The outcome is reported in the
+`ParametersAppliedAtRuntime` and `ParametersRequireRestart` events:
+
+```bash
+kubectl get events --field-selector involvedObject.name=cluster-sample \
+  | grep -E 'ParametersAppliedAtRuntime|ParametersRequireRestart'
+```
+
+A change is settled only once every instance has answered, so an instance that
+stays not ready holds back the restart that a refused parameter needs. Deleting
+that Pod lets it come back and answer. Removing a parameter always restarts the
+instances: the server cannot be told to go back to a default it does not
+report, so the value is reset by restarting from `my.cnf`.
+
+To reapply the whole of `spec.mysql.parameters` to the running servers, for
+example after someone changed a variable by hand with `SET GLOBAL`, run:
+
+```bash
+kubectl cnmsql reload cluster-sample
+```
+
+This stamps the Cluster's `cnmsql.cnmsql.co/reload` annotation. The operator
+then calls each ready instance's manager over mTLS, which sets every parameter
+in the spec with `SET GLOBAL`. A parameter the server refuses keeps its current
+value until the next restart.
 
 cnmsql owns replication, backup, PITR, identity, and lifecycle-critical
 settings. User parameters that conflict with managed keys are rejected by the
