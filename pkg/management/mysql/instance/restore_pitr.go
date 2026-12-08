@@ -21,7 +21,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"os/exec"
@@ -44,6 +43,17 @@ import (
 // replay has completed. It makes the replay reentrant: a retry skips it instead
 // of re-applying already-executed GTIDs (which mysqld rejects).
 const pitrSentinelFile = ".cnmsql-pitr-done"
+
+// pitrStartedFile marks that a MariaDB replay with no way to resume began
+// streaming into the data directory (see markUnresumableReplay).
+const pitrStartedFile = ".cnmsql-pitr-started"
+
+// ErrReplayInterrupted is returned when an earlier attempt was interrupted
+// partway through a replay that cannot be resumed.
+var ErrReplayInterrupted = errors.New(
+	"pitr: an earlier attempt was interrupted partway through the replay, and this replay cannot resume: " +
+		"the data directory holds part of it, and replaying again would apply those transactions twice; " +
+		"delete the cluster and recover again")
 
 // maybeReplay runs the point-in-time replay unless a previous attempt already
 // completed it (sentinel present on the data directory).
@@ -93,6 +103,11 @@ func (o *RestoreOptions) replayBinlogs(ctx context.Context, bt engine.BackupTool
 	if err != nil {
 		return err
 	}
+	if o.Anchor != nil {
+		// A snapshot restore carries its anchor in its manifest, not in a
+		// binlog-info file.
+		anchor = *o.Anchor
+	}
 	// The backup metadata carries two anchor facts the in-archive binlog-info file
 	// cannot: the fully-specified anchor GTID (a MariaDB 10.11 backup's binlog-info
 	// has only file+position; the GTID was resolved at backup time via
@@ -114,12 +129,18 @@ func (o *RestoreOptions) replayBinlogs(ctx context.Context, bt engine.BackupTool
 	}
 	log.Info("Read base backup anchor GTID", "anchorGTID", anchor.GTIDSet, "anchorServer", anchorServer)
 
-	// Load the cluster-level archive index: the ordered timeline of UUID segments.
+	// Load the cluster-level archive index: the ordered timeline of UUID
+	// segments, with the dead-branch record its archiver may not have merged
+	// yet (design 047).
 	indexKey := objectstore.ArchiveIndexKey(o.ObjectStore, o.SourceCluster)
-	var index objectstore.ArchiveIndex
-	if err := o.binlogClient().GetJSON(ctx, o.ObjectStore.Bucket, indexKey, &index); err != nil {
-		return fmt.Errorf("pitr: reading archive index %q: %w", indexKey, err)
+	read, exists, err := objectstore.ReadArchiveIndex(ctx, o.binlogClient(), o.ObjectStore, o.SourceCluster)
+	if err != nil {
+		return fmt.Errorf("pitr: %w", err)
 	}
+	if !exists {
+		return fmt.Errorf("pitr: archive index %q not found", indexKey)
+	}
+	index := *read
 
 	var plan binlog.ReplayPlan
 	if eng.Flavor() == engine.FlavorMariaDB {
@@ -455,10 +476,7 @@ func (o *RestoreOptions) applyReplay(
 ) (err error) {
 	log := logf.FromContext(ctx).WithName("instance-pitr")
 
-	args := temporaryServerArgs(o.ConfigFile, o.DataDir, o.Socket)
-	args = append(args,
-		"--skip-grant-tables",
-	)
+	args := o.replayServerArgs(eng.Flavor())
 
 	stdout, stderr := newProcessLogWriters(log.WithName("temporary-mysqld"))
 	sup := NewProcessSupervisor(o.MysqldPath, args,
@@ -490,17 +508,17 @@ func (o *RestoreOptions) applyReplay(
 	if err != nil {
 		return err
 	}
-	// Always reap the session's SQL client, and let its exit status surface only
-	// when the streaming reported no error: a mid-stream decode failure
-	// truncates the stream, which makes the client exit too, and the streaming
-	// error is the root cause worth reporting.
+	// Always reap the session's SQL client. A mid-stream decode failure
+	// truncates the stream, and the client then exits cleanly on EOF.
+	// When both fail, both are reported: a client that died mid-stream (a
+	// statement the server refused) takes the binlog client down with it.
 	finished := false
 	defer func() {
 		if finished {
 			return
 		}
-		if finErr := sess.finish(); err == nil {
-			err = finErr
+		if finErr := sess.finish(); finErr != nil {
+			err = errors.Join(finErr, err)
 		}
 	}()
 
@@ -509,7 +527,14 @@ func (o *RestoreOptions) applyReplay(
 	// A MariaDB targetGTID recovery is bounded by byte offsets (mariadb-binlog has
 	// no --include-gtids), computed by scanning the downloaded binlogs.
 	if isMariaDB && plan.MariaDBPositional {
-		return o.replayMariadbPositional(ctx, plan, files, sess)
+		return o.replayMariadbPositional(ctx, plan, files, sess, verifyConn)
+	}
+	if isMariaDB {
+		// The concatenation path starts from a byte offset in the anchor file and
+		// has no sequence to resume from.
+		if err := o.markUnresumableReplay(); err != nil {
+			return err
+		}
 	}
 
 	replayFiles := files
@@ -559,6 +584,72 @@ func (o *RestoreOptions) applyReplay(
 	return verifyReplayedGTIDs(ctx, verifyConn, plan)
 }
 
+// maxAllowedPacketArg lifts the packet limit to the protocol's maximum for the
+// replay. mysqlbinlog and mariadb-binlog emit all the row events of one
+// statement as a single base64 BINLOG statement, about 4/3 the size of its row
+// image, while the source wrote them in binlog_row_event_max_size pieces: a
+// bulk statement the source committed without trouble does not fit the default
+// packet (64 MiB on MySQL, 16 MiB on MariaDB), and every recovery point past
+// it would be out of reach.
+var maxAllowedPacketArg = fmt.Sprintf("--max-allowed-packet=%d", engine.MaxLoadPacketBytes)
+
+// replayServerArgs returns the arguments of the temporary server the replay
+// applies to.
+func (o *RestoreOptions) replayServerArgs(flavor engine.Flavor) []string {
+	args := append(temporaryServerArgs(o.ConfigFile, o.DataDir, o.Socket),
+		"--skip-grant-tables",
+		maxAllowedPacketArg,
+	)
+	if flavor == engine.FlavorMariaDB {
+		// A retry resumes from the server's binlog position (mariadbResumeSeq),
+		// which has to hold every transaction the data does, crash or not.
+		args = append(args, "--sync-binlog=1")
+	}
+	return args
+}
+
+// replayClientArgs returns the arguments of the SQL client the replay streams
+// through.
+func (o *RestoreOptions) replayClientArgs() []string {
+	return []string{"--socket=" + o.Socket, "--user=root", "--binary-mode", maxAllowedPacketArg}
+}
+
+// mariadbResumeSeq returns the sequence a MariaDB positional replay starts
+// after: the anchor's, or the one the server's binlog position has reached in
+// the replayed domain when that is further.
+//
+// The replay keeps each transaction's GTID, and the temporary server logs what
+// it applies, so its @@gtid_binlog_pos is how far an interrupted attempt got.
+// mariadb-binlog cannot skip executed transactions the way MySQL's GTID_NEXT
+// does: replaying again from the anchor would apply them twice, failing on a
+// duplicate key at best and silently doubling an update at worst.
+func mariadbResumeSeq(anchorSeq uint64, binlogPos string, domain uint32) (uint64, error) {
+	pos, err := engine.ParseMariaDBPosition(strings.TrimSpace(binlogPos))
+	if err != nil {
+		return 0, fmt.Errorf("pitr: parsing the temporary server's gtid_binlog_pos %q: %w", binlogPos, err)
+	}
+	for _, g := range pos {
+		if g.Domain == domain && g.Seq > anchorSeq {
+			return g.Seq, nil
+		}
+	}
+	return anchorSeq, nil
+}
+
+// markUnresumableReplay records that a replay with no way to resume is about
+// to stream into the data directory, and refuses to start one over a data
+// directory an earlier attempt already streamed into.
+func (o *RestoreOptions) markUnresumableReplay() error {
+	marker := filepath.Join(o.DataDir, pitrStartedFile)
+	if _, err := os.Stat(marker); err == nil {
+		return ErrReplayInterrupted
+	}
+	if err := os.WriteFile(marker, []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o640); err != nil {
+		return fmt.Errorf("pitr: marking the replay started: %w", err)
+	}
+	return nil
+}
+
 // verifyReplayedGTIDs reads the GTID set the MySQL replay ended with and checks
 // that it crossed no transaction the archive failed to deliver (see
 // binlog.VerifyReplayedGTIDs).
@@ -582,7 +673,7 @@ func verifyReplayedGTIDs(ctx context.Context, conn *sql.Conn, plan binlog.Replay
 // --stop-position; the server's GTID state advances across chunks so the result
 // ends exactly at target.
 func (o *RestoreOptions) replayMariadbPositional(
-	ctx context.Context, plan binlog.ReplayPlan, files []string, sess *replaySession,
+	ctx context.Context, plan binlog.ReplayPlan, files []string, sess *replaySession, conn *sql.Conn,
 ) error {
 	log := logf.FromContext(ctx).WithName("instance-pitr")
 
@@ -628,6 +719,21 @@ func (o *RestoreOptions) replayMariadbPositional(
 			log.Info("Derived MariaDB anchor sequence from backup binlog position",
 				"anchorFile", plan.AnchorFile, "position", plan.StartPosition, "anchorSeq", anchorSeq)
 		}
+	}
+
+	// A retry after an interrupted replay continues where that attempt stopped.
+	var binlogPos string
+	if err := conn.QueryRowContext(ctx, "SELECT @@GLOBAL.gtid_binlog_pos").Scan(&binlogPos); err != nil {
+		return fmt.Errorf("pitr: reading the temporary server's gtid_binlog_pos: %w", err)
+	}
+	resumeSeq, err := mariadbResumeSeq(anchorSeq, binlogPos, plan.MariaDBDomain)
+	if err != nil {
+		return err
+	}
+	if resumeSeq != anchorSeq {
+		log.Info("Resuming MariaDB replay past what an earlier attempt applied",
+			"anchorSeq", anchorSeq, "resumeSeq", resumeSeq, "gtidBinlogPos", binlogPos)
+		anchorSeq = resumeSeq
 	}
 
 	positional := make([]binlog.PositionalFile, len(files))
@@ -708,13 +814,17 @@ const replayPrologue = "SET @@SESSION.SQL_LOG_BIN=0;\n" +
 // data's own accounts, whose passwords the recovery flow does not control.
 // The MariaDB positional path streams several chunks, so all chunks share
 // this one process.
+//
+// The stream is an OS pipe both children hold directly, with no copy through
+// this process: when the SQL client dies, the binlog client's next write
+// fails and it exits, instead of blocking forever on a stream nobody reads.
 type replaySession struct {
 	o      *RestoreOptions
 	bt     engine.BackupTool
 	sqlBin string
 	apply  *exec.Cmd
-	pr     *io.PipeReader
-	pw     *io.PipeWriter
+	// pw is the write end of the SQL client's stdin.
+	pw *os.File
 }
 
 // startReplaySession starts the replay's SQL client with the grant-loading
@@ -726,9 +836,11 @@ func (o *RestoreOptions) startReplaySession(ctx context.Context, bt engine.Backu
 	if sqlBin == "" {
 		sqlBin = bt.SQLClientBinary()
 	}
-	pr, pw := io.Pipe()
-	apply := exec.CommandContext(ctx, sqlBin,
-		"--socket="+o.Socket, "--user=root", "--binary-mode")
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return nil, fmt.Errorf("pitr: creating the replay stream: %w", err)
+	}
+	apply := exec.CommandContext(ctx, sqlBin, o.replayClientArgs()...)
 	apply.Stdin = pr
 	// MYSQL_PWD keeps the (empty here) password off the argv; the connection is
 	// established under --skip-grant-tables, before grant checking exists.
@@ -737,19 +849,22 @@ func (o *RestoreOptions) startReplaySession(ctx context.Context, bt engine.Backu
 	apply.Stdout = applyOut
 	apply.Stderr = applyErr
 
-	if err := apply.Start(); err != nil {
-		_ = pr.CloseWithError(err)
-		_ = pw.CloseWithError(err)
+	err = apply.Start()
+	// The client holds its own copy of the read end; keeping ours open would
+	// keep the stream writable after the client is gone.
+	_ = pr.Close()
+	if err != nil {
+		_ = pw.Close()
 		return nil, fmt.Errorf("pitr: starting %s: %w", sqlBin, err)
 	}
 	if _, err := pw.Write([]byte(replayPrologue)); err != nil {
 		// A write fails only once the read side is gone, i.e. the client exited;
 		// reap it before reporting.
-		_ = pw.CloseWithError(err)
+		_ = pw.Close()
 		_ = apply.Wait()
 		return nil, fmt.Errorf("pitr: priming %s stream: %w", sqlBin, err)
 	}
-	return &replaySession{o: o, bt: bt, sqlBin: sqlBin, apply: apply, pr: pr, pw: pw}, nil
+	return &replaySession{o: o, bt: bt, sqlBin: sqlBin, apply: apply, pw: pw}, nil
 }
 
 // streamChunk runs the binlog client for one bounded set of files into the
@@ -780,13 +895,10 @@ func (s *replaySession) streamChunk(ctx context.Context, replayArgs []string) er
 }
 
 // finish closes the replay stream and reaps the SQL client. It must be called
-// exactly once per session (applyReplay defers it); when the stream was
-// truncated by an earlier decode failure, the client's own exit status is
-// secondary and the caller reports the streaming error instead.
+// exactly once per session (applyReplay defers it).
 func (s *replaySession) finish() error {
 	_ = s.pw.Close() // EOF: the client drains any remaining stream and exits
 	appErr := s.apply.Wait()
-	_ = s.pr.Close()
 	if appErr != nil {
 		return fmt.Errorf("pitr: %s apply: %w", s.sqlBin, appErr)
 	}

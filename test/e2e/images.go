@@ -30,6 +30,12 @@ var managerImage = func() string {
 // suite against that one version.
 var instanceImage = instanceImageFor(sampleVersion())
 
+// proxysqlImage is the ProxySQL image the Pooler specs run. The operator's
+// compiled default is the same image; the specs set it explicitly on the Pooler
+// so the image loaded into Kind is the one used. Overridable with
+// E2E_PROXYSQL_IMAGE.
+var proxysqlImage = envOr("E2E_PROXYSQL_IMAGE", "proxysql/proxysql:3.0.13")
+
 // mariadbSampleVersion is the MariaDB version used by the MariaDB e2e specs.
 // Overridable with E2E_MARIADB_VERSION so CI can pin a specific MariaDB release.
 func mariadbSampleVersion() string {

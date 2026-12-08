@@ -17,12 +17,16 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -115,8 +119,9 @@ func TestReconcileRetentionThrottleExpired(t *testing.T) {
 	}
 }
 
-// recordingS3Server answers LIST with an empty result, HEAD with 404 and
-// DELETE with 204, and records "METHOD /path?prefix=..." for each request.
+// recordingS3Server answers LIST with an empty result, HEAD and GET of an
+// object with 404 and DELETE with 204, and records "METHOD /path?prefix=..."
+// for each request.
 func recordingS3Server(t *testing.T) (*httptest.Server, func() []string) {
 	t.Helper()
 	var mu sync.Mutex
@@ -125,10 +130,15 @@ func recordingS3Server(t *testing.T) (*httptest.Server, func() []string) {
 		mu.Lock()
 		seen = append(seen, r.Method+" "+r.URL.Path+"?prefix="+r.URL.Query().Get("prefix"))
 		mu.Unlock()
-		switch r.Method {
-		case http.MethodHead:
+		objectKey := strings.Contains(strings.Trim(r.URL.Path, "/"), "/")
+		switch {
+		case r.Method == http.MethodHead:
 			w.WriteHeader(http.StatusNotFound)
-		case http.MethodDelete:
+		case r.Method == http.MethodGet && objectKey:
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`<Error><Code>NoSuchKey</Code><Message>missing</Message></Error>`))
+		case r.Method == http.MethodDelete:
 			w.WriteHeader(http.StatusNoContent)
 		default:
 			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>`))
@@ -253,11 +263,37 @@ func memS3ServerModified(
 			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodPut:
 			writes = append(writes, "PUT /"+bucket+"/"+key)
+			body, _ := io.ReadAll(r.Body)
+			if strings.HasPrefix(r.Header.Get("X-Amz-Content-Sha256"), "STREAMING-") {
+				body = decodeAWSChunked(body)
+			}
+			objects[bucket+"/"+key] = string(body)
 			w.Header().Set("ETag", `"0"`)
 		}
 	}))
 	t.Cleanup(server.Close)
 	return server, func() []string { mu.Lock(); defer mu.Unlock(); return slices.Clone(writes) }
+}
+
+// decodeAWSChunked strips the aws-chunked framing a streaming-signed PUT
+// carries ("<hex size>;chunk-signature=...\r\n<data>\r\n", ending with a
+// zero-size chunk).
+func decodeAWSChunked(body []byte) []byte {
+	var out []byte
+	for len(body) > 0 {
+		header, rest, ok := bytes.Cut(body, []byte("\r\n"))
+		if !ok {
+			break
+		}
+		sizeHex, _, _ := bytes.Cut(header, []byte(";"))
+		size, err := strconv.ParseInt(string(sizeHex), 16, 64)
+		if err != nil || size == 0 || int64(len(rest)) < size {
+			break
+		}
+		out = append(out, rest[:size]...)
+		body = bytes.TrimPrefix(rest[size:], []byte("\r\n"))
+	}
+	return out
 }
 
 func mustJSON(t *testing.T, v any) string {
@@ -270,8 +306,9 @@ func mustJSON(t *testing.T, v any) string {
 }
 
 // Retention across two stores: the expired base backup is deleted through the
-// base store and the binlog it alone covered, plus the rewritten index, through
-// the archive store. Swapping the two clients fails this test.
+// base store and the binlog it alone covered through the archive store. The
+// index no longer lists the binlog (the archiver dropped it on an earlier
+// request), so it goes now. Swapping the two clients fails this test.
 func TestReconcileRetentionAppliesExpiryPerStore(t *testing.T) {
 	t.Parallel()
 
@@ -292,7 +329,6 @@ func TestReconcileRetentionAppliesExpiryPerStore(t *testing.T) {
 		"binlogs/archive/demo/binlogs/_index.json": mustJSON(t, objectstore.ArchiveIndex{
 			ClusterName: "demo",
 			ClusterUID:  testClusterUID,
-			Segments:    []objectstore.ArchiveSegment{{ServerUUID: uuid, Binlogs: []string{"binlog.000001"}}},
 		}),
 	})
 
@@ -326,11 +362,13 @@ func TestReconcileRetentionAppliesExpiryPerStore(t *testing.T) {
 	for _, want := range []string{
 		"DELETE /binlogs/archive/demo/binlogs/" + uuid + "/binlog.000001",
 		"DELETE /binlogs/archive/demo/binlogs/" + uuid + "/binlog.000001.json",
-		"PUT /binlogs/archive/demo/binlogs/_index.json",
 	} {
 		if !slices.Contains(got, want) {
 			t.Fatalf("archive store writes %v missing %q", got, want)
 		}
+	}
+	if anyContains(got, "PUT /binlogs/archive/demo/binlogs/_index.json") {
+		t.Fatalf("retention wrote the archive index: %v", got)
 	}
 	if anyContains(got, "bk-old") {
 		t.Fatalf("archive store was asked to delete a base backup: %v", got)
@@ -425,10 +463,11 @@ func TestReconcileRetentionExpiresBinlogsWithoutReadingEveryManifest(t *testing.
 		uploaded[key+".json"] = last.Add(time.Minute)
 		names = append(names, name)
 	}
+	// The archiver already dropped the expired files on an earlier request.
 	objects["binlogs/archive/demo/binlogs/_index.json"] = mustJSON(t, objectstore.ArchiveIndex{
 		ClusterName: "demo",
 		ClusterUID:  testClusterUID,
-		Segments:    []objectstore.ArchiveSegment{{ServerUUID: uuid, Binlogs: names}},
+		Segments:    []objectstore.ArchiveSegment{{ServerUUID: uuid, Binlogs: names[expired:]}},
 	})
 	logSrv, logRequests := memS3ServerModified(t, objects, func(key string) time.Time { return uploaded[key] })
 
@@ -658,4 +697,357 @@ func TestReconcileRetentionSkipsRefusedCredentialSecrets(t *testing.T) {
 		t.Fatalf("event = %q, want %s", event, reasonObjectStoreCredentialsRefused)
 	}
 	assertRetentionStamped(t, r, cluster)
+}
+
+// completedSnapshotBackup is a completed volumeSnapshot Backup of cluster.
+func completedSnapshotBackup(name, cluster string, started, completed time.Time) *mysqlv1alpha1.Backup {
+	startedAt, stoppedAt := metav1.NewTime(started), metav1.NewTime(completed)
+	return &mysqlv1alpha1.Backup{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+		Spec: mysqlv1alpha1.BackupSpec{
+			Cluster: mysqlv1alpha1.LocalObjectReference{Name: cluster},
+			Method:  mysqlv1alpha1.BackupMethodVolumeSnapshot,
+		},
+		Status: mysqlv1alpha1.BackupStatus{
+			Phase:     mysqlv1alpha1.BackupPhaseCompleted,
+			StartedAt: &startedAt,
+			StoppedAt: &stoppedAt,
+		},
+	}
+}
+
+func TestReconcileRetentionExpiresSnapshotBackupsWithoutAnObjectStore(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	day := 24 * time.Hour
+	cluster := baseCluster()
+	cluster.Spec.Backup = &mysqlv1alpha1.BackupConfiguration{
+		VolumeSnapshot:  &mysqlv1alpha1.VolumeSnapshotConfiguration{},
+		RetentionPolicy: "7d",
+	}
+	cluster.Status.CurrentPrimary = instanceName(cluster, 1)
+	expired := completedSnapshotBackup("snap-old", "demo", now.Add(-30*day), now.Add(-30*day))
+	newest := completedSnapshotBackup("snap-new", "demo", now.Add(-20*day), now.Add(-20*day))
+	otherCluster := completedSnapshotBackup("other-old", "other", now.Add(-30*day), now.Add(-30*day))
+	running := completedSnapshotBackup("snap-running", "demo", now.Add(-40*day), now.Add(-40*day))
+	running.Status.Phase = mysqlv1alpha1.BackupPhaseRunning
+
+	scheme := testScheme(t)
+	r := &ClusterReconciler{
+		Client: fake.NewClientBuilder().WithScheme(scheme).
+			WithStatusSubresource(&mysqlv1alpha1.Cluster{}).
+			WithObjects(cluster, expired, newest, otherCluster, running).Build(),
+		Scheme:   scheme,
+		Recorder: record.NewFakeRecorder(10),
+	}
+	if err := r.reconcileRetention(context.Background(), cluster); err != nil {
+		t.Fatal(err)
+	}
+
+	got := &mysqlv1alpha1.Backup{}
+	if err := r.Get(context.Background(), client.ObjectKeyFromObject(expired), got); err != nil {
+		t.Fatal(err)
+	}
+	if got.DeletionTimestamp.IsZero() || got.Annotations[mysqlv1alpha1.BackupDeleteVolumeSnapshotsAnnotation] != "true" ||
+		!slices.Contains(got.Finalizers, mysqlv1alpha1.BackupCleanupFinalizer) {
+		t.Fatalf("expired snapshot Backup not deleted with its cleanup: %+v", got.ObjectMeta)
+	}
+	for _, kept := range []*mysqlv1alpha1.Backup{newest, otherCluster, running} {
+		if err := r.Get(context.Background(), client.ObjectKeyFromObject(kept), got); err != nil {
+			t.Fatalf("%s: %v", kept.Name, err)
+		}
+		if !got.DeletionTimestamp.IsZero() {
+			t.Fatalf("%s was expired; only the cluster's completed, superseded snapshots expire", kept.Name)
+		}
+	}
+	assertRetentionStamped(t, r, cluster)
+}
+
+// A retained volume snapshot started before an archived binlog's last event
+// still needs that binlog for point-in-time recovery, though the object-store
+// backup the binlog followed expired.
+func TestReconcileRetentionKeepsBinlogsARetainedSnapshotNeeds(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().UTC()
+	old, recent := now.Add(-60*24*time.Hour), now.Add(-24*time.Hour)
+	const uuid = "3e11fa47-71ca-11e1-9e33-c80aa9429562"
+	baseSrv, baseWrites := memS3Server(t, map[string]string{
+		"backups/base/demo/bk-old/id-old/metadata.json": mustJSON(t, objectstore.BackupMetadata{
+			ClusterUID: testClusterUID, StartedAt: old, CompletedAt: old}),
+		"backups/base/demo/bk-new/id-new/metadata.json": mustJSON(t, objectstore.BackupMetadata{
+			ClusterUID: testClusterUID, StartedAt: recent, CompletedAt: recent}),
+		"backups/base/demo/bk-old/id-old/backup.xbstream": "x",
+		"backups/base/demo/binlogs/" + uuid + "/binlog.000001.json": mustJSON(t, objectstore.BinlogMetadata{
+			ServerUUID: uuid, BinlogName: "binlog.000001", LastEventTime: old.Add(2 * time.Hour)}),
+		"backups/base/demo/binlogs/" + uuid + "/binlog.000001": "b",
+		"backups/base/demo/binlogs/_index.json": mustJSON(t, objectstore.ArchiveIndex{
+			ClusterName: "demo",
+			ClusterUID:  testClusterUID,
+			Segments:    []objectstore.ArchiveSegment{{ServerUUID: uuid, Binlogs: []string{"binlog.000001"}}},
+		}),
+	})
+
+	cluster := baseCluster()
+	cluster.UID = testClusterUID
+	cluster.Spec.Backup = &mysqlv1alpha1.BackupConfiguration{
+		ObjectStore:     storeAt(baseSrv.URL, "backups", "base"),
+		VolumeSnapshot:  &mysqlv1alpha1.VolumeSnapshotConfiguration{},
+		RetentionPolicy: "30d",
+	}
+	cluster.Status.CurrentPrimary = instanceName(cluster, 1)
+	snapshot := completedSnapshotBackup("snap", "demo", old.Add(time.Hour), recent)
+	scheme := testScheme(t)
+	r := &ClusterReconciler{
+		Client: fake.NewClientBuilder().WithScheme(scheme).
+			WithStatusSubresource(&mysqlv1alpha1.Cluster{}).
+			WithObjects(cluster, s3CredentialsSecret(), snapshot).Build(),
+		Scheme:   scheme,
+		Recorder: record.NewFakeRecorder(10),
+	}
+	if err := r.reconcileRetention(context.Background(), cluster); err != nil {
+		t.Fatal(err)
+	}
+	got := baseWrites()
+	if !slices.Contains(got, "DELETE /backups/base/demo/bk-old/id-old/metadata.json") {
+		t.Fatalf("store writes = %v, want the expired backup deleted", got)
+	}
+	for _, req := range got {
+		if strings.HasPrefix(req, "DELETE ") && strings.Contains(req, "binlog.000001") {
+			t.Fatalf("store writes = %v, want the binlog the retained snapshot needs kept", got)
+		}
+	}
+}
+
+// While the index lists an expired binlog, retention asks the archiver to drop
+// it and deletes nothing: the index never references a deleted file (design
+// 047). An unchanged request is not written again.
+func TestReconcileRetentionAsksTheArchiverBeforeDeleting(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().UTC()
+	old, recent := now.Add(-60*24*time.Hour), now.Add(-24*time.Hour)
+	const uuid = "3e11fa47-71ca-11e1-9e33-c80aa9429562"
+	baseSrv, _ := memS3Server(t, map[string]string{
+		"backups/base/demo/bk-old/id-old/metadata.json": mustJSON(t, objectstore.BackupMetadata{
+			ClusterUID: testClusterUID, StartedAt: old, CompletedAt: old}),
+		"backups/base/demo/bk-new/id-new/metadata.json": mustJSON(t, objectstore.BackupMetadata{
+			ClusterUID: testClusterUID, StartedAt: recent, CompletedAt: recent}),
+	})
+	objects := map[string]string{
+		"binlogs/archive/demo/binlogs/" + uuid + "/binlog.000001.json": mustJSON(t, objectstore.BinlogMetadata{
+			ServerUUID: uuid, BinlogName: "binlog.000001", LastEventTime: old.Add(time.Hour)}),
+		"binlogs/archive/demo/binlogs/" + uuid + "/binlog.000001": "b",
+		"binlogs/archive/demo/binlogs/_index.json": mustJSON(t, objectstore.ArchiveIndex{
+			ClusterName: "demo",
+			ClusterUID:  testClusterUID,
+			Segments: []objectstore.ArchiveSegment{
+				{ServerUUID: uuid, Binlogs: []string{"binlog.000001"}},
+				// Dangling: loaded from a copy older than the delete.
+				{ServerUUID: "gone", Binlogs: []string{"binlog.000003"}},
+			},
+		}),
+	}
+	logSrv, logRequests := memS3Server(t, objects)
+
+	cluster := baseCluster()
+	cluster.UID = testClusterUID
+	cluster.Spec.Backup = &mysqlv1alpha1.BackupConfiguration{
+		ObjectStore:     storeAt(baseSrv.URL, "backups", "base"),
+		RetentionPolicy: "30d",
+		ContinuousArchiving: &mysqlv1alpha1.ContinuousArchivingConfiguration{
+			Enabled: true, ObjectStore: storeAt(logSrv.URL, "binlogs", "archive"),
+		},
+	}
+	cluster.Status.CurrentPrimary = instanceName(cluster, 1)
+	scheme := testScheme(t)
+	r := &ClusterReconciler{
+		Client: fake.NewClientBuilder().WithScheme(scheme).
+			WithStatusSubresource(&mysqlv1alpha1.Cluster{}).
+			WithObjects(cluster, s3CredentialsSecret()).Build(),
+		Scheme:   scheme,
+		Recorder: record.NewFakeRecorder(10),
+	}
+	if err := r.reconcileRetention(context.Background(), cluster); err != nil {
+		t.Fatal(err)
+	}
+	got := logRequests()
+	if anyContains(got, "DELETE /binlogs/archive/demo/binlogs/"+uuid) {
+		t.Fatalf("deleted a binlog the index still lists: %v", got)
+	}
+	if anyContains(got, "PUT /binlogs/archive/demo/binlogs/_index.json") {
+		t.Fatalf("retention wrote the archive index: %v", got)
+	}
+	requestKey := "/binlogs/archive/demo/binlogs/" + objectstore.RetentionRequestName
+	if !slices.Contains(got, "PUT "+requestKey) {
+		t.Fatalf("archive store requests %v do not write the retention request", got)
+	}
+
+	osClient, err := objectstore.NewClient(objectstore.Config{
+		Endpoint: logSrv.URL, ForcePathStyle: true, AccessKeyID: "k", SecretAccessKey: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var request objectstore.RetentionRequest
+	if err := osClient.GetJSON(context.Background(), "binlogs",
+		"archive/demo/binlogs/"+objectstore.RetentionRequestName, &request); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][]string{uuid: {"binlog.000001"}, "gone": {"binlog.000003"}}
+	if !reflect.DeepEqual(request.Binlogs, want) {
+		t.Fatalf("request = %v, want %v", request.Binlogs, want)
+	}
+
+	// The next pass expires no base backup, but carries the request over: the
+	// index still lists the files, so it is not rewritten.
+	cluster.Status.LastRetentionRunTime = nil
+	if err := r.reconcileRetention(context.Background(), cluster); err != nil {
+		t.Fatal(err)
+	}
+	puts := 0
+	for _, req := range logRequests() {
+		if req == "PUT "+requestKey {
+			puts++
+		}
+	}
+	if puts != 1 {
+		t.Fatalf("the unchanged request was written %d times, want once", puts)
+	}
+
+	// The archiver applied it: the pass after deletes the file and withdraws
+	// the request.
+	objects["binlogs/archive/demo/binlogs/_index.json"] = mustJSON(t, objectstore.ArchiveIndex{
+		ClusterName: "demo", ClusterUID: testClusterUID,
+	})
+	cluster.Status.LastRetentionRunTime = nil
+	if err := r.reconcileRetention(context.Background(), cluster); err != nil {
+		t.Fatal(err)
+	}
+	got = logRequests()
+	for _, want := range []string{
+		"DELETE /binlogs/archive/demo/binlogs/" + uuid + "/binlog.000001",
+		"DELETE /binlogs/archive/demo/binlogs/" + uuid + "/binlog.000001.json",
+	} {
+		if !slices.Contains(got, want) {
+			t.Fatalf("archive store requests %v missing %q", got, want)
+		}
+	}
+	request = objectstore.RetentionRequest{}
+	if err := osClient.GetJSON(context.Background(), "binlogs",
+		"archive/demo/binlogs/"+objectstore.RetentionRequestName, &request); err != nil {
+		t.Fatal(err)
+	}
+	if !request.Empty() {
+		t.Fatalf("request = %v, want it withdrawn once applied", request.Binlogs)
+	}
+}
+
+// A base backup taken on a lagging replica anchors before it started: the
+// binlogs between its anchor and its start end before the horizon, yet
+// recovery from it replays them. Retention keeps them, and still expires the
+// ones the anchor holds, whether the anchor is in the backup's manifest or on
+// a volume-snapshot Backup.
+func TestReconcileRetentionKeepsBinlogsALaggingBackupNeeds(t *testing.T) {
+	t.Parallel()
+	const uuid = "3e11fa47-71ca-11e1-9e33-c80aa9429562"
+	cases := []struct {
+		name     string
+		mariadb  bool
+		snapshot bool
+		anchor   string
+		gtids    [3]string
+	}{
+		{name: "mysql base backup", anchor: uuid + ":1-100",
+			gtids: [3]string{uuid + ":1-100", uuid + ":101-150", uuid + ":151-200"}},
+		{name: "mariadb base backup", mariadb: true, anchor: "0-1-100",
+			gtids: [3]string{"0-1-100", "0-1-150", "0-1-200"}},
+		{name: "mysql volume snapshot", snapshot: true, anchor: uuid + ":1-100",
+			gtids: [3]string{uuid + ":1-100", uuid + ":101-150", uuid + ":151-200"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			now := time.Now().UTC()
+			old, lagging := now.Add(-60*24*time.Hour), now.Add(-24*time.Hour)
+			base := map[string]string{
+				"backups/base/demo/bk-old/id-old/metadata.json": mustJSON(t, objectstore.BackupMetadata{
+					ClusterUID: testClusterUID, StartedAt: old, CompletedAt: old}),
+			}
+			var objs []client.Object
+			if tc.snapshot {
+				snap := completedSnapshotBackup("snap", "demo", lagging, lagging.Add(time.Minute))
+				snap.Status.EndGTID = tc.anchor
+				objs = append(objs, snap)
+				// A newer object-store backup lets the old one expire.
+				base["backups/base/demo/bk-new/id-new/metadata.json"] = mustJSON(t, objectstore.BackupMetadata{
+					ClusterUID: testClusterUID, StartedAt: lagging.Add(2 * time.Hour),
+					CompletedAt: lagging.Add(3 * time.Hour), AnchorGTID: uuid + ":1-200"})
+			} else {
+				base["backups/base/demo/bk-lag/id-lag/metadata.json"] = mustJSON(t, objectstore.BackupMetadata{
+					ClusterUID: testClusterUID, StartedAt: lagging, CompletedAt: lagging.Add(time.Hour),
+					AnchorGTID: tc.anchor})
+			}
+			baseSrv, _ := memS3Server(t, base)
+
+			// The replica was two hours behind: binlog.000001 is what its data
+			// holds, binlog.000002 what it lacks, binlog.000003 after its start.
+			lastEvents := [3]time.Time{lagging.Add(-2 * time.Hour), lagging.Add(-time.Hour), lagging.Add(time.Hour)}
+			objects := map[string]string{
+				"binlogs/archive/demo/binlogs/_index.json": mustJSON(t, objectstore.ArchiveIndex{
+					ClusterName: "demo", ClusterUID: testClusterUID,
+					Segments: []objectstore.ArchiveSegment{{ServerUUID: uuid, Binlogs: []string{"binlog.000003"}}},
+				}),
+			}
+			uploaded := map[string]time.Time{}
+			for i, last := range lastEvents {
+				name := fmt.Sprintf("binlog.%06d", i+1)
+				key := "binlogs/archive/demo/binlogs/" + uuid + "/" + name
+				objects[key] = "b"
+				objects[key+".json"] = mustJSON(t, objectstore.BinlogMetadata{
+					ServerUUID: uuid, BinlogName: name, GTIDSet: tc.gtids[i], LastEventTime: last})
+				uploaded[key+".json"] = last.Add(time.Minute)
+			}
+			logSrv, logRequests := memS3ServerModified(t, objects, func(key string) time.Time { return uploaded[key] })
+
+			cluster := baseCluster()
+			cluster.UID = testClusterUID
+			if tc.mariadb {
+				cluster.Spec.Flavor = mysqlv1alpha1.FlavorMariaDB
+			}
+			cluster.Spec.Backup = &mysqlv1alpha1.BackupConfiguration{
+				ObjectStore:     storeAt(baseSrv.URL, "backups", "base"),
+				RetentionPolicy: "30d",
+				ContinuousArchiving: &mysqlv1alpha1.ContinuousArchivingConfiguration{
+					Enabled: true, ObjectStore: storeAt(logSrv.URL, "binlogs", "archive"),
+				},
+			}
+			if tc.snapshot {
+				cluster.Spec.Backup.VolumeSnapshot = &mysqlv1alpha1.VolumeSnapshotConfiguration{}
+			}
+			cluster.Status.CurrentPrimary = instanceName(cluster, 1)
+			scheme := testScheme(t)
+			r := &ClusterReconciler{
+				Client: fake.NewClientBuilder().WithScheme(scheme).
+					WithStatusSubresource(&mysqlv1alpha1.Cluster{}).
+					WithObjects(append(objs, cluster, s3CredentialsSecret())...).Build(),
+				Scheme:   scheme,
+				Recorder: record.NewFakeRecorder(10),
+			}
+			if err := r.reconcileRetention(context.Background(), cluster); err != nil {
+				t.Fatal(err)
+			}
+
+			var deleted []string
+			for _, request := range logRequests() {
+				if name, ok := strings.CutPrefix(request, "DELETE /binlogs/archive/demo/binlogs/"+uuid+"/"); ok &&
+					!strings.HasSuffix(name, ".json") {
+					deleted = append(deleted, name)
+				}
+			}
+			if want := []string{"binlog.000001"}; !slices.Equal(deleted, want) {
+				t.Fatalf("deleted %v, want %v: the backup's data lacks binlog.000002", deleted, want)
+			}
+		})
+	}
 }

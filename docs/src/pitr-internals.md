@@ -45,7 +45,8 @@ flavor say so in their heading.
 ## Object store layout
 
 Everything for one source cluster lives under its cluster prefix. Archiving
-writes four kinds of object; the base backup writes two more.
+writes four kinds of object, the operator two more next to the index, and the
+base backup two more.
 
 ```text
 <path>/<cluster>/
@@ -53,6 +54,8 @@ writes four kinds of object; the base backup writes two more.
 ├── metadata.json                   # base backup manifest (recovery anchor)
 └── binlogs/
     ├── _index.json                 # cluster-level timeline (discovery + order)
+    ├── _retention.json             # entries retention asks the primary to drop
+    ├── _disowned.json              # transactions of dead-branch base backups
     └── <server-uuid>/
         ├── _archive_status.json    # this segment's archive frontier
         ├── binlog.000004           # raw binlog bytes
@@ -129,10 +132,11 @@ itself carries:
   shipped.
 - `generation`, the highest `status.currentPrimaryGeneration` of a primary that
   wrote it (see [Fencing](#fencing)).
-- `disowned`, every transaction ever recorded as disowned (a MySQL `gtidSet`, or
+- `disowned`, every transaction recorded as disowned (a MySQL `gtidSet`, or
   MariaDB `ranges`), whether by a fork record or by a base backup found on a
-  dead branch. Unlike fork records it is not attached to a segment, so it
-  outlives retention.
+  dead branch, less what the surviving timeline holds again (see [the fork
+  check](#the-fork-check)). Unlike fork records it is not attached to a
+  segment, so it outlives retention.
 - `archivedThrough`, the time before which every transaction the primary
   committed is archived.
 - `mariadbTimeline`, the MariaDB primary timeline (see [Replication and
@@ -207,23 +211,37 @@ flowchart LR
 - **Purge is archive-gated.** The optional purge gate only lets MySQL recycle logs
   already shipped, so unarchived logs are not lost unless an operator bypasses the
   guard.
-- **The index self-repairs.** Each file's status is written before the index.
-  A failed index write (a crash, an exhausted compare-and-swap, a store error)
-  leaves the file archived but unindexed; the archiver remembers which of its
-  files the index lists, re-reads the index after any failed write and on start,
-  and folds back every archived file it finds missing.
-- **A stale index write is undone.** Every index write is a read-modify-write of
-  one object. On a store that neither enforces conditional writes nor
-  guarantees read-after-update consistency (OpenStack Swift behind an S3 API),
-  a write can start from an older copy and drop the files added since, with no
-  error anywhere. Every index write, and the check after each archive pass,
-  therefore re-adds the files the archiver knows belong in its segment and the
-  copy it read lacks, in sequence order. A file older than everything the
-  segment still lists, or whose manifest is gone, was expired by retention and
-  is forgotten instead. The same stale write can bring back entries retention
-  removed, whose files stay deleted: every retention pass drops the entries
-  whose manifest is gone, checking each one directly, since a file archived
-  after the pass listed the archive is in the index and not in the listing.
+- **One writer for the index.** Only the writable primary writes
+  `_index.json`. It loads the index once per writable stretch (start,
+  promotion) and from then on writes from its own copy, never from a re-read,
+  so a store that neither enforces conditional writes nor guarantees
+  read-after-update consistency (OpenStack Swift behind an S3 API) cannot make
+  it drop an entry. A failed write leaves its copy as it was, and the next
+  pass writes the same change. Before each write it reads the stored index's
+  `generation` only: a newer one means a newer primary owns the index, and
+  this one stops writing it.
+- **The index catches up on load.** Each file's status is written before the
+  index. The copy a primary loads may be older than the last writes. It lists
+  the segment directories under `binlogs/` (one delimiter listing), reads each
+  segment's `_archive_status.json`, and folds in every file between the last
+  one the index lists and the status's last one whose manifest is there. A
+  segment the copy lacks entirely, its own or a former primary's, is rebuilt
+  from its manifests; one whose files retention all deleted has none and stays
+  out. It does the same every five minutes, which is how files a former
+  MariaDB primary drains (it never writes the index) reach it.
+- **Others ask, the primary writes.** Retention and the dead-branch judge run
+  in the operator. They write `_retention.json` (the entries to drop) and
+  `_disowned.json` (the transactions of dead-branch base backups), which the
+  primary reads at most every five minutes and applies on its next write.
+  Retention deletes an expired file only once the index no longer lists it,
+  and asks for index entries whose manifest is gone to be dropped too (marked
+  `dangling` in the request). The primary never lists an expired file of its
+  own again, nor ships it again while mysqld keeps it on disk; a dangling one
+  it still has it ships again, and lists once retention withdraws it.
+  Retention carries a file into its next request only while its manifest
+  still says it expired. Recovery merges `_disowned.json` into the index it
+  reads, since no primary may be running to do it; the operator drops from it
+  what the primary holds again.
 - **Archived through.** Once every rotated log is shipped, everything committed
   before the archiver's last forced rotation is archived, and while the active
   log has not grown since, everything committed at all. The primary stamps that
@@ -275,17 +293,11 @@ writable.
   the segment holds past it is disowned. History the timeline has no verdict on
   records nothing.
 
-The primary, retention and (on MariaDB) a draining former primary all write the
-index, so every index write is a compare-and-swap: an S3 conditional PUT (`If-Match` on
-the ETag it read, `If-None-Match: *` to create it). A writer that loses the race
-re-reads the index and re-applies its change on top of the winner's, so neither
-change is lost, and a primary holding a stale copy cannot bring back a segment
-retention just dropped. A store that does not implement conditional PUTs
-answers 501 and gets unconditional writes from then on. There a lost write
-delays a fork record by one pass, because the transactions are still disowned
-and the next check finds them again, and an archived file dropped from a
-segment's list is put back by its archiver's next index write (see [Archiving
-guarantees](#archiving-guarantees)).
+Only the writable primary writes the index (see [Archiving
+guarantees](#archiving-guarantees)), from its own copy, so no write needs a
+conditional PUT. A demoted primary finishing a pass reads the stored
+generation first and stops at a newer one; a stale read can hide it, and then
+the successor's next write, within about a minute, puts its own copy back.
 
 The primary reports the records it read in its archiving status, and the
 operator mirrors them into `status.continuousArchiving.forkGTIDs` and
@@ -664,6 +676,24 @@ as `anchorServerUUID`, loaded onto `ReplayPlan.AnchorServerUUID`, and read by
 - **Reentrant.** After a successful replay cnmsql writes `.cnmsql-pitr-done` on the
   data directory. A retried restore Job sees the sentinel and skips replay
   instead of re-applying GTIDs (which `mysqld` would reject).
+- **Resumable.** A retry after a replay that was interrupted partway does not
+  apply a transaction twice. On MySQL the replay sets `GTID_NEXT`, so executed
+  transactions are skipped. `mariadb-binlog` has no such filter, so a MariaDB
+  positional replay reads the temporary server's `@@gtid_binlog_pos` and starts
+  after the sequence it reached (the temporary server runs with
+  `sync_binlog=1`, so that position holds everything the data does). The
+  MariaDB concatenation path (a time or latest target on a multi-domain
+  archive) cannot resume: it writes `.cnmsql-pitr-started` before streaming and
+  a retry that finds it fails with a clear error instead of replaying again.
+- **A dead client fails the replay.** The binlog client writes straight into the
+  SQL client's stdin, so when the SQL client exits on an error the binlog client
+  exits too and the restore Job fails, with both exit statuses reported.
+- **Large statements.** The binlog tools emit all the row events of a statement
+  as one base64 `BINLOG` statement, so the temporary server and the SQL client
+  both run with `max_allowed_packet` at its 1 GiB maximum.
+- **Whole-second time targets.** Binlog event timestamps are whole seconds. Both
+  flavors cut a `targetTime` at its second, so replay can stop up to one second
+  before a target with a fractional part and never after it.
 - **Anchor persistence across retries.** The backup's binlog-info is copied into
   the durable data directory, not just the scratch backup dir, so a retry that lost
   the scratch dir still replays from the correct anchor instead of from genesis.

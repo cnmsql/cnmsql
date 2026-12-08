@@ -28,8 +28,8 @@ import (
 )
 
 // staleStore is an eventually consistent store without conditional writes
-// (OpenStack Swift behind an S3 API): every index write is unconditional, and
-// a read can be made to return the index as it was a number of writes ago.
+// (OpenStack Swift behind an S3 API): a read can be made to return the index
+// as it was a number of writes ago.
 type staleStore struct {
 	*memStore
 	history [][]byte
@@ -38,8 +38,8 @@ type staleStore struct {
 	staleReads int
 }
 
-func (s *staleStore) PutJSONIf(ctx context.Context, bucket, key string, v any, _ string) error {
-	if err := s.PutJSON(ctx, bucket, key, v); err != nil {
+func (s *staleStore) PutJSON(ctx context.Context, bucket, key string, v any) error {
+	if err := s.memStore.PutJSON(ctx, bucket, key, v); err != nil {
 		return err
 	}
 	if strings.HasSuffix(key, objectstore.ArchiveIndexName) {
@@ -48,17 +48,17 @@ func (s *staleStore) PutJSONIf(ctx context.Context, bucket, key string, v any, _
 	return nil
 }
 
-func (s *staleStore) GetJSONVersion(ctx context.Context, bucket, key string, v any) (string, bool, error) {
+func (s *staleStore) GetJSONIfExists(ctx context.Context, bucket, key string, v any) (bool, error) {
 	back := s.staleReads
 	if back == 0 || !strings.HasSuffix(key, objectstore.ArchiveIndexName) {
-		return s.memStore.GetJSONVersion(ctx, bucket, key, v)
+		return s.memStore.GetJSONIfExists(ctx, bucket, key, v)
 	}
 	s.staleReads = 0
 	at := len(s.history) - 1 - back
 	if at < 0 {
-		return "", false, nil
+		return false, nil
 	}
-	return "stale", true, json.Unmarshal(s.history[at], v)
+	return true, json.Unmarshal(s.history[at], v)
 }
 
 func threeFileArchive(t *testing.T) (dir string, scan Scanner, logs func(rotated int) []BinaryLog) {
@@ -83,9 +83,9 @@ func threeFileArchive(t *testing.T) (dir string, scan Scanner, logs func(rotated
 	return dir, scan, logs
 }
 
-// An index write that starts from a stale copy of the index must not drop the
-// file a previous write added: the bytes and the manifest are in the store,
-// and recovery only reads the index.
+// The primary writes the index from its own copy (design 047), so a stale
+// read of the stored index never drops a file a previous write added: the
+// bytes and the manifest are in the store, and recovery only reads the index.
 func TestStaleIndexReadDoesNotDropAFile(t *testing.T) {
 	t.Parallel()
 	dir, scan, logs := threeFileArchive(t)
@@ -95,7 +95,7 @@ func TestStaleIndexReadDoesNotDropAFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The write for binlog.000003 reads the index as it was before
+	// Any read for binlog.000003 sees the index as it was before
 	// binlog.000002 was added.
 	store.staleReads = 1
 	if _, err := a.ArchivePending(context.Background(), logs(3)); err != nil {
@@ -112,54 +112,37 @@ func TestStaleIndexReadDoesNotDropAFile(t *testing.T) {
 	}
 }
 
-// A stale read can go back further than one write.
-func TestStaleIndexReadRestoresEveryDroppedFile(t *testing.T) {
+// A process that loads a stale copy (a restart or a promotion right after a
+// write) catches it up from its segment's status and manifests, even for files
+// mysqld already purged.
+func TestStaleLoadCatchesUpFromTheStatus(t *testing.T) {
 	t.Parallel()
 	dir, scan, logs := threeFileArchive(t)
 	store := &staleStore{memStore: newMemStore()}
-	a := newTestArchiver(t, store, dir, scan)
-	if _, err := a.ArchivePending(context.Background(), logs(3)); err != nil {
+	if _, err := newTestArchiver(t, store, dir, scan).ArchivePending(context.Background(), logs(3)); err != nil {
 		t.Fatal(err)
 	}
+	// Only the newest file is still on disk.
+	purged := MarkActive([]BinaryLog{{Name: "binlog.000004"}, {Name: "binlog.000005"}})
 
-	store.staleReads = 2
-	if _, err := a.ArchivePending(context.Background(), logs(4)); err != nil {
-		t.Fatal(err)
-	}
-
-	seg := readSegment(t, store.memStore, a)
-	if len(seg.Binlogs) != 4 || seg.GTIDSet != testUUID+":1-12" {
-		t.Errorf("index binlogs = %v set = %q, want four files covering %s:1-12", seg.Binlogs, seg.GTIDSet, testUUID)
+	for back, name := range map[int]string{1: "a write behind", 3: "before the segment"} {
+		store.staleReads = back
+		a := newTestArchiver(t, store, dir, scan)
+		if _, err := a.ArchivePending(context.Background(), purged); err != nil {
+			t.Fatal(err)
+		}
+		seg := readSegment(t, store.memStore, a)
+		want := []string{"binlog.000001", "binlog.000002", "binlog.000003", "binlog.000004"}
+		if !slices.Equal(seg.Binlogs, want) || seg.GTIDSet != testUUID+":1-12" {
+			t.Errorf("load %s: index binlogs = %v set = %q, want %v covering %s:1-12",
+				name, seg.Binlogs, seg.GTIDSet, want, testUUID)
+		}
 	}
 }
 
-// A stale read can predate the instance's segment altogether. The files it
-// drops are then older than the one being added, like expired ones, but their
-// manifests are still in the store.
-func TestStaleIndexReadRestoresADroppedSegment(t *testing.T) {
-	t.Parallel()
-	dir, scan, logs := threeFileArchive(t)
-	store := &staleStore{memStore: newMemStore()}
-	a := newTestArchiver(t, store, dir, scan)
-	if _, err := a.ArchivePending(context.Background(), logs(3)); err != nil {
-		t.Fatal(err)
-	}
-
-	store.staleReads = 3
-	if _, err := a.ArchivePending(context.Background(), logs(4)); err != nil {
-		t.Fatal(err)
-	}
-
-	seg := readSegment(t, store.memStore, a)
-	want := []string{"binlog.000001", "binlog.000002", "binlog.000003", "binlog.000004"}
-	if !slices.Equal(seg.Binlogs, want) || seg.GTIDSet != testUUID+":1-12" {
-		t.Errorf("index binlogs = %v set = %q, want %v covering %s:1-12", seg.Binlogs, seg.GTIDSet, want, testUUID)
-	}
-}
-
-// Retention removes a file from the store and then from the index. The
-// archiver must not put it back.
-func TestExpiredFilesAreNotRestoredToTheIndex(t *testing.T) {
+// Retention asks for a file to be dropped; the archiver drops it and does not
+// bring it back, even after loading a copy that still lists it.
+func TestRequestedFilesLeaveTheIndex(t *testing.T) {
 	t.Parallel()
 	dir, scan, logs := threeFileArchive(t)
 	store := &staleStore{memStore: newMemStore()}
@@ -169,36 +152,43 @@ func TestExpiredFilesAreNotRestoredToTheIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	request := objectstore.RetentionRequest{Binlogs: map[string][]string{testUUID: {"binlog.000001"}}}
+	if err := store.PutJSON(ctx, "backups", objectstore.RetentionRequestKey(a.objectStore, "demo"), &request); err != nil {
+		t.Fatal(err)
+	}
+	later := a.now().Add(indexRefresh)
+	a.now = func() time.Time { return later }
+	if _, err := a.ArchivePending(ctx, logs(4)); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"binlog.000002", "binlog.000003", "binlog.000004"}
+	if seg := readSegment(t, store.memStore, a); !slices.Equal(seg.Binlogs, want) {
+		t.Fatalf("index binlogs = %v, want %v", seg.Binlogs, want)
+	}
+
+	// Retention deletes the file now the index no longer lists it. A process
+	// that loads a stale copy listing it again drops it on its first write.
 	keys, err := objectstore.BuildBinlogKeys(a.objectStore, "demo", testUUID, "binlog.000001")
 	if err != nil {
 		t.Fatal(err)
 	}
 	delete(store.objects, "backups/"+keys.BinlogKey)
 	delete(store.objects, "backups/"+keys.ManifestKey)
-	indexKey := objectstore.ArchiveIndexKey(a.objectStore, "demo")
-	var idx objectstore.ArchiveIndex
-	if err := store.GetJSON(ctx, "backups", indexKey, &idx); err != nil {
+	store.staleReads = 1
+	b := newTestArchiver(t, store, dir, scan)
+	writeBinlog(t, dir, "binlog.000006", "binlog.000006")
+	if _, err := b.ArchivePending(ctx, append(logs(5)[:5:5], BinaryLog{Name: "binlog.000006"})); err != nil {
 		t.Fatal(err)
 	}
-	idx.Segments[0].Binlogs = []string{"binlog.000002", "binlog.000003"}
-	if err := store.PutJSON(ctx, "backups", indexKey, idx); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := a.ArchivePending(ctx, logs(4)); err != nil {
-		t.Fatal(err)
-	}
-	seg := readSegment(t, store.memStore, a)
-	if want := []string{"binlog.000002", "binlog.000003", "binlog.000004"}; !slices.Equal(seg.Binlogs, want) {
-		t.Errorf("index binlogs = %v, want %v", seg.Binlogs, want)
+	seg := readSegment(t, store.memStore, b)
+	if slices.Contains(seg.Binlogs, "binlog.000001") {
+		t.Fatalf("index binlogs = %v, the requested file came back", seg.Binlogs)
 	}
 }
 
-// The check that follows every archive pass reads the index too. When that
-// read is the stale one, the write-back must not drop the file just added, and
-// a check that finds a file missing puts it back without waiting for the next
-// rotation.
-func TestArchiveCheckRestoresADroppedFile(t *testing.T) {
+// The check that follows every archive pass writes from the primary's copy
+// too, so a stale read around it changes nothing.
+func TestArchiveCheckKeepsEveryFile(t *testing.T) {
 	t.Parallel()
 	dir, scan, logs := threeFileArchive(t)
 	store := &staleStore{memStore: newMemStore()}
@@ -215,15 +205,5 @@ func TestArchiveCheckRestoresADroppedFile(t *testing.T) {
 	}
 	if seg := readSegment(t, store.memStore, a); len(seg.Binlogs) != 2 || seg.GTIDSet != testUUID+":1-6" {
 		t.Fatalf("after a stale check: binlogs = %v set = %q, want both files", seg.Binlogs, seg.GTIDSet)
-	}
-
-	// Another writer's stale write drops binlog.000002 behind the archiver's
-	// back; nothing is due, but the check sees the hole.
-	store.objects["backups/"+objectstore.ArchiveIndexKey(a.objectStore, "demo")] = store.history[0]
-	if _, err := a.CheckArchive(ctx, time.Time{}); err != nil {
-		t.Fatal(err)
-	}
-	if seg := readSegment(t, store.memStore, a); len(seg.Binlogs) != 2 || seg.GTIDSet != testUUID+":1-6" {
-		t.Fatalf("after a foreign stale write: binlogs = %v set = %q, want both files", seg.Binlogs, seg.GTIDSet)
 	}
 }

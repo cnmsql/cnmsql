@@ -8,4 +8,5 @@ resources:
 - mysql_v1alpha1_imagecatalog.yaml
 - mysql_v1alpha1_clusterimagecatalog.yaml
 - mysql_v1alpha1_logicalrestore.yaml
+- mysql_v1alpha1_pooler.yaml
 # +kubebuilder:scaffold:manifestskustomizesamples

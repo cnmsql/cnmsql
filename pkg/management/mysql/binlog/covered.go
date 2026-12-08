@@ -20,16 +20,10 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"time"
 
 	"github.com/cnmsql/cnmsql/pkg/management/mysql/objectstore"
 	"github.com/cnmsql/cnmsql/pkg/management/mysql/replication"
 )
-
-// coverageRefresh is how long the primary reuses the archive coverage it
-// read. It judges every closed binlog it left out against it on every pass,
-// and the index is too large an object to read each time.
-const coverageRefresh = 5 * time.Minute
 
 // archiveCovers reports whether the archive index already covers every
 // transaction of a file (design 041).
@@ -39,19 +33,14 @@ const coverageRefresh = 5 * time.Minute
 // timeline twice. A file the archive covers only in part is shipped whole: it
 // carries the old primary's unarchived tail.
 //
-// The index copy read may be stale. A stale copy lists less than the archive
-// holds, so it can ship a file that was not needed and never leaves out one
-// that was.
+// It judges against the primary's own copy of the index (design 047), caught
+// up with every segment's status when it was loaded, so it lists at least what
+// the stored index did.
 func (a *Archiver) archiveCovers(ctx context.Context, fileGTIDSet string) (bool, error) {
-	if a.coverageAt.IsZero() || a.now().Sub(a.coverageAt) >= coverageRefresh {
-		var index objectstore.ArchiveIndex
-		key := objectstore.ArchiveIndexKey(a.objectStore, a.clusterName)
-		if _, _, err := a.store.GetJSONVersion(ctx, a.objectStore.Bucket, key, &index); err != nil {
-			return false, fmt.Errorf("binlog: reading archive index: %w", err)
-		}
-		a.coverage, a.coverageAt = index.CoveredGTIDSet, a.now()
+	if err := a.loadIndex(ctx); err != nil {
+		return false, err
 	}
-	held, err := replication.GTIDContains(a.coverage, fileGTIDSet)
+	held, err := replication.GTIDContains(a.index.CoveredGTIDSet, fileGTIDSet)
 	if err != nil {
 		return false, fmt.Errorf("binlog: comparing a file with the archive coverage: %w", err)
 	}
@@ -91,13 +80,6 @@ func (a *Archiver) leaveOutIfCovered(
 	}
 	a.covered[name] = file
 	return objectstore.BinlogMetadata{GTIDSet: file.scan.GTIDSet}, errCovered
-}
-
-// ForgetCoverage drops the coverage read as a primary. An instance that is
-// promoted again must not judge its files against what the archive held
-// before it was demoted.
-func (a *Archiver) ForgetCoverage() {
-	a.coverage, a.coverageAt = "", time.Time{}
 }
 
 // forgetCovered drops the memo of the files left out that are no longer

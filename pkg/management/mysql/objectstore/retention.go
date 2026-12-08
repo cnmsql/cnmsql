@@ -19,6 +19,7 @@ package objectstore
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -64,30 +65,71 @@ type BackupEntry struct {
 	Meta BackupMetadata
 }
 
+// SnapshotEntry is a completed volume-snapshot Backup (design 045): a base
+// backup that lives in the Kubernetes cluster rather than the object store,
+// and anchors point-in-time recovery the same way.
+type SnapshotEntry struct {
+	// BackupName is the Backup object's name.
+	BackupName string
+	// StartedAt and CompletedAt are the Backup's start and completion times.
+	StartedAt   time.Time
+	CompletedAt time.Time
+	// AnchorGTID is the Backup's anchor (status.endGTID), the GTID position of
+	// its consistent point. Empty when unknown: a cold snapshot completed
+	// without reading it.
+	AnchorGTID string
+}
+
 // RetentionPlan is the pure decision of a retention pass: which base backups and
-// binlog files to delete, and the rewritten archive index.
+// binlog files to delete, and which index entries to ask the archiver to drop.
 type RetentionPlan struct {
 	// DeleteBackupPrefixes are the backup directory prefixes to remove wholesale.
 	DeleteBackupPrefixes []string
+	// DeleteSnapshotBackups are the volume-snapshot Backups to delete, with
+	// their VolumeSnapshots.
+	DeleteSnapshotBackups []string
 	// DeleteBinlogKeys are the object keys to remove: each file's key followed
-	// by its manifest's.
+	// by its manifest's. Only expired files the index no longer lists are
+	// deleted, so the index never references a deleted file.
 	DeleteBinlogKeys []string
-	// NewIndex is the rewritten archive index, or nil when no binlog was removed
-	// (so the existing index is left untouched).
-	NewIndex *ArchiveIndex
-	// DeletedBinlogs maps a segment's server UUID to the binlog basenames the
-	// plan deletes from it. ApplyBinlogExpiry re-applies it to the index as it
-	// is at write time, not to the copy the plan was computed from, so a write
-	// another index writer made in between is kept.
-	DeletedBinlogs map[string]map[string]struct{}
+	// Request names the expired files the index still lists. The archiver, the
+	// index's only writer, drops them, and a later pass deletes them (design
+	// 047).
+	Request RetentionRequest
 	// Horizon is the recovery horizon: the oldest retained base backup's start
-	// time. Binlogs ending before it are uncoverable. Zero when nothing expired.
+	// time, volume snapshots included. Binlogs ending before it are
+	// uncoverable. Zero when nothing expired.
 	Horizon time.Time
+	// Retained is the same oldest retained start whether or not anything
+	// expired: what a file requested on an earlier pass must still end before
+	// to be deleted now (see CarryRequest). Zero with no base backup at all.
+	Retained time.Time
+	// Anchors are the known anchors of the retained base backups, volume
+	// snapshots included. A binlog behind the horizon expires only once each
+	// of them holds its transactions (see AnchorsHold).
+	Anchors []string
+	// Covers compares an anchor with a file's GTIDs (see NewAnchorCovers).
+	// Nil judges binlogs by the horizon alone.
+	Covers AnchorCovers
+	// deleting holds the binlog keys already in DeleteBinlogKeys.
+	deleting map[string]bool
+}
+
+// deleteFile adds a file and then its manifest to the deletes, once.
+func (plan *RetentionPlan) deleteFile(keys BinlogKeys) {
+	if plan.deleting[keys.ManifestKey] {
+		return
+	}
+	if plan.deleting == nil {
+		plan.deleting = map[string]bool{}
+	}
+	plan.deleting[keys.ManifestKey] = true
+	plan.DeleteBinlogKeys = append(plan.DeleteBinlogKeys, keys.BinlogKey, keys.ManifestKey)
 }
 
 // Empty reports whether the plan would delete nothing.
 func (p RetentionPlan) Empty() bool {
-	return len(p.DeleteBackupPrefixes) == 0 && len(p.DeleteBinlogKeys) == 0
+	return len(p.DeleteBackupPrefixes) == 0 && len(p.DeleteBinlogKeys) == 0 && len(p.DeleteSnapshotBackups) == 0
 }
 
 // PlanRetention plans which base backups a retention pass expires, and the
@@ -99,107 +141,161 @@ func (p RetentionPlan) Empty() bool {
 //   - The most recent base backup is always retained (the floor), even if
 //     expired — a cluster must always have something to recover from.
 //   - The recovery horizon is the oldest retained base backup's StartedAt. A
-//     binlog file whose last event predates the horizon is uncoverable (no
-//     retained base to apply it onto): ExpiredBinlogs finds those files and
-//     ExpireBinlogs adds them to the plan. The horizon is zero, and no binlog
-//     expires, unless a base backup did.
+//     binlog file whose last event predates the horizon, and whose
+//     transactions every retained base backup's known anchor already holds
+//     (AnchorsHold), is uncoverable: no retained base needs it applied.
+//     ExpiredBinlogs finds those files and ExpireBinlogs adds them to the
+//     plan. The horizon is zero, and no binlog expires, unless a base backup
+//     did.
 func PlanRetention(backups []BackupEntry, cutoff time.Time) RetentionPlan {
+	return PlanRetentionWithSnapshots(backups, nil, cutoff)
+}
+
+// PlanRetentionWithSnapshots is PlanRetention over both kinds of base backup:
+// those in the object store and volume snapshots. Each kind expires on the
+// same cutoff and keeps its own floor, its most recent backup: snapshots live
+// in the Kubernetes cluster, so a recent one must not expire the last
+// object-store backup a cluster can be recovered from elsewhere. The horizon
+// is the oldest StartedAt across what both kinds retain, so the archive keeps
+// the binlogs any retained snapshot needs for point-in-time recovery.
+func PlanRetentionWithSnapshots(backups []BackupEntry, snapshots []SnapshotEntry, cutoff time.Time) RetentionPlan {
 	var plan RetentionPlan
-	if len(backups) == 0 {
-		// No base backups to anchor a horizon: never strand the binlog archive.
-		return plan
+	var horizon time.Time
+	retain := func(startedAt time.Time, anchor string) {
+		if horizon.IsZero() || startedAt.Before(horizon) {
+			horizon = startedAt
+		}
+		if anchor != "" {
+			plan.Anchors = append(plan.Anchors, anchor)
+		}
 	}
 
-	sorted := make([]BackupEntry, len(backups))
-	copy(sorted, backups)
-	sort.Slice(sorted, func(i, j int) bool {
-		return sorted[i].Meta.CompletedAt.Before(sorted[j].Meta.CompletedAt)
+	sortedBackups := slices.Clone(backups)
+	sort.SliceStable(sortedBackups, func(i, j int) bool {
+		return sortedBackups[i].Meta.CompletedAt.Before(sortedBackups[j].Meta.CompletedAt)
 	})
-
-	newestIdx := len(sorted) - 1
-	var retained []BackupEntry
-	for i, entry := range sorted {
-		if i != newestIdx && entry.Meta.CompletedAt.Before(cutoff) {
+	for i, entry := range sortedBackups {
+		if i != len(sortedBackups)-1 && entry.Meta.CompletedAt.Before(cutoff) {
 			plan.DeleteBackupPrefixes = append(plan.DeleteBackupPrefixes, entry.Prefix)
 			continue
 		}
-		retained = append(retained, entry)
+		retain(entry.Meta.StartedAt, entry.Meta.AnchorGTID)
 	}
 
-	if len(plan.DeleteBackupPrefixes) == 0 {
-		// Nothing expired: leave binlogs alone (the oldest backup still covers
-		// the whole archive).
+	sortedSnapshots := slices.Clone(snapshots)
+	sort.SliceStable(sortedSnapshots, func(i, j int) bool {
+		return sortedSnapshots[i].CompletedAt.Before(sortedSnapshots[j].CompletedAt)
+	})
+	for i, entry := range sortedSnapshots {
+		if i != len(sortedSnapshots)-1 && entry.CompletedAt.Before(cutoff) {
+			plan.DeleteSnapshotBackups = append(plan.DeleteSnapshotBackups, entry.BackupName)
+			continue
+		}
+		retain(entry.StartedAt, entry.AnchorGTID)
+	}
+
+	plan.Retained = horizon
+	// Nothing expired: leave binlogs alone (the oldest backup still covers the
+	// whole archive). With no backup at all there is no horizon to anchor on,
+	// and the archive is never stranded.
+	if len(plan.DeleteBackupPrefixes) == 0 && len(plan.DeleteSnapshotBackups) == 0 {
 		return plan
 	}
-
-	plan.Horizon = retained[0].Meta.StartedAt
+	plan.Horizon = horizon
 	return plan
 }
 
 // ExpireBinlogs adds to the plan the archived files found behind its horizon
-// (ExpiredBinlogs) and rewrites the index to drop them.
+// (ExpiredBinlogs): the ones the index still lists to the request, the others
+// to the deletes.
+//
+// A file leaves the index before it leaves the store. The index is only
+// written by the primary's archiver, so retention asks it to drop the entry and
+// deletes the file on a pass whose index read no longer lists it. A stale read
+// lists more, which only delays the delete.
 //
 // A nil index parks the whole pass. The index is the only record tying archived
-// files to timeline segments, and rewriting it is what keeps the two in step.
-// Deleting without one leaves the files gone but unrecorded, so the index the
-// archiver writes next can claim GTID coverage no surviving file carries — the
-// same silent gap the archiver's lockstep write exists to prevent. Keeping
-// binlogs the horizon calls uncoverable only costs storage, and the archiver
-// restores the index on its next pass, so the stall clears itself.
+// files to timeline segments, and deleting without one could take files a lost
+// index would list again once the archiver restores it. Keeping binlogs the
+// horizon calls uncoverable only costs storage, and the stall clears itself.
 func (plan *RetentionPlan) ExpireBinlogs(expired []ArchivedBinlog, index *ArchiveIndex) {
 	if plan.Horizon.IsZero() || index == nil {
 		return
 	}
-
-	deleted := map[string]map[string]struct{}{} // serverUUID -> set of binlog basenames
 	for _, file := range expired {
-		plan.DeleteBinlogKeys = append(plan.DeleteBinlogKeys, file.Keys.BinlogKey, file.Keys.ManifestKey)
-		set := deleted[file.ServerUUID]
-		if set == nil {
-			set = map[string]struct{}{}
-			deleted[file.ServerUUID] = set
+		if index.Lists(file.ServerUUID, file.Name) {
+			plan.Request.Add(file.ServerUUID, file.Name)
+			continue
 		}
-		set[file.Name] = struct{}{}
+		plan.deleteFile(file.Keys)
 	}
-
-	if len(deleted) == 0 {
-		return
-	}
-	plan.NewIndex = rewriteIndex(index, deleted)
-	plan.DeletedBinlogs = deleted
 }
 
-// rewriteIndex returns a copy of index with the deleted binlog basenames removed
-// from each segment; segments left with no binlogs are dropped, taking their
-// fork records with them.
-func rewriteIndex(index *ArchiveIndex, deleted map[string]map[string]struct{}) *ArchiveIndex {
-	// Copy every index-level field (fork-check stamp, generation, disowned
-	// set, ...) as is; only the segments are rebuilt. Segments are copied whole
-	// below, so their fork records survive.
-	copied := *index
-	out := &copied
-	out.Segments = nil
-	out.UpdatedAt = time.Now().UTC()
-	for _, seg := range index.Segments {
-		set := deleted[seg.ServerUUID]
-		if set == nil {
-			out.Segments = append(out.Segments, seg)
-			continue
-		}
-		kept := make([]string, 0, len(seg.Binlogs))
-		for _, name := range seg.Binlogs {
-			if _, gone := set[name]; gone {
+// ManifestLookup reads one archived file's manifest, reporting false when it
+// is not in the store.
+type ManifestLookup func(ctx context.Context, keys BinlogKeys) (BinlogMetadata, bool, error)
+
+// LookupBinlogManifests returns the ManifestLookup of the archive in bucket.
+func LookupBinlogManifests(client *Client, bucket string) ManifestLookup {
+	return func(ctx context.Context, keys BinlogKeys) (BinlogMetadata, bool, error) {
+		var meta BinlogMetadata
+		found, err := client.GetJSONIfExists(ctx, bucket, keys.ManifestKey, &meta)
+		return meta, found, err
+	}
+}
+
+// CarryRequest takes over the files the previous pass requested. Binlogs only
+// expire in the pass whose base backup expired, so a file that pass asked the
+// archiver to drop is not found expired again: the ones the index still lists
+// stay requested, and the ones it no longer lists and the store still holds
+// are deleted now. A nil index parks it, as in ExpireBinlogs.
+//
+// Nothing is carried on the previous request's word alone. Each file must
+// still be expired by its manifest: its last event before the oldest retained
+// base backup's start, and its transactions held by every retained base
+// backup's known anchor (AnchorsHold). A file requested as dangling is not
+// carried at all (RequestDanglingIndexEntries finds it again while it is), nor
+// is one whose manifest is gone: either may be shipped again, and a request
+// carried over it would have the archiver drop, and this pass delete, a file
+// recovery needs.
+func (plan *RetentionPlan) CarryRequest(
+	ctx context.Context, previous RetentionRequest, archived []ArchivedBinlog, index *ArchiveIndex,
+	lookup ManifestLookup,
+) error {
+	if index == nil || plan.Retained.IsZero() {
+		return nil
+	}
+	stored := make(map[string]BinlogKeys, len(archived))
+	for _, file := range archived {
+		stored[file.ServerUUID+"/"+file.Name] = file.Keys
+	}
+	for _, uuid := range slices.Sorted(maps.Keys(previous.Binlogs)) {
+		for _, name := range previous.Binlogs[uuid] {
+			if previous.IsDangling(uuid, name) {
 				continue
 			}
-			kept = append(kept, name)
+			// The listing finds a file by its manifest: one it lacks has none
+			// (or landed since, and is not expired).
+			keys, held := stored[uuid+"/"+name]
+			if !held {
+				continue
+			}
+			meta, found, err := lookup(ctx, keys)
+			if err != nil {
+				return err
+			}
+			if !found || meta.LastEventTime.IsZero() || !meta.LastEventTime.Before(plan.Retained) ||
+				!plan.AnchorsHold(meta) {
+				continue
+			}
+			if index.Lists(uuid, name) {
+				plan.Request.Add(uuid, name)
+				continue
+			}
+			plan.deleteFile(keys)
 		}
-		if len(kept) == 0 {
-			continue
-		}
-		seg.Binlogs = kept
-		out.Segments = append(out.Segments, seg)
 	}
-	return out
+	return nil
 }
 
 // ListBaseBackups walks a cluster's backup prefix and reads every base backup
@@ -298,10 +394,8 @@ func ApplyBackupExpiry(
 	return nil
 }
 
-// ApplyBinlogExpiry deletes the uncoverable binlogs from the archive store,
-// then rewrites the archive index. The index rewrite is done last so a mid-run
-// failure leaves a still-valid index; any objects deleted but not yet
-// de-indexed are cleaned up on the next pass.
+// ApplyBinlogExpiry deletes the uncoverable binlogs the index no longer lists
+// from the archive store.
 //
 // Files are deleted binlogDeleteConcurrency at a time, each one's manifest
 // after the file: the listing finds a file by its manifest, so a manifest
@@ -310,7 +404,6 @@ func ApplyBinlogExpiry(
 	ctx context.Context,
 	client *Client,
 	store mysqlv1alpha1.S3ObjectStore,
-	clusterName string,
 	plan RetentionPlan,
 ) error {
 	deletes, deleteCtx := errgroup.WithContext(ctx)
@@ -325,62 +418,34 @@ func ApplyBinlogExpiry(
 			return nil
 		})
 	}
-	if err := deletes.Wait(); err != nil {
-		return err
-	}
-	return rewriteArchiveIndex(ctx, client, store.Bucket, ArchiveIndexKey(store, clusterName), plan)
+	return deletes.Wait()
 }
 
-// rewriteArchiveIndex drops the plan's deleted binlogs from the index as it is
-// now. The archiver, a drain and retention all write the index; rewriting the
-// copy the plan was computed from would discard whatever another writer added
-// in between, and the archiver writing a copy it read before this rewrite
-// would bring dropped segments, fork records included, back. The
-// compare-and-swap in UpdateArchiveIndex closes both.
-func rewriteArchiveIndex(ctx context.Context, store VersionedStore, bucket, key string, plan RetentionPlan) error {
-	if len(plan.DeletedBinlogs) == 0 {
-		return nil
-	}
-	return UpdateArchiveIndex(ctx, store, bucket, key, func(idx *ArchiveIndex, exists bool) (bool, error) {
-		if !exists {
-			return false, nil
-		}
-		*idx = *rewriteIndex(idx, plan.DeletedBinlogs)
-		return true, nil
-	})
-}
-
-// DanglingStore is what DropDanglingIndexEntries needs of the archive store.
-type DanglingStore interface {
-	VersionedStore
+// Exister reports whether an object is in the store.
+type Exister interface {
 	Exists(ctx context.Context, bucket, key string) (bool, error)
 }
 
-// DropDanglingIndexEntries removes from the archive index the binlogs it
-// lists whose files are gone, and returns how many it removed.
+// RequestDanglingIndexEntries adds to request the files the index lists whose
+// manifest is gone, and returns how many it added.
 //
-// Retention deletes a file and then drops it from the index. On a store
-// without conditional writes that can serve a stale read, another writer's
-// index write can start from a copy older than that and bring the entries
-// back. The files stay deleted, so a recovery that planned them would fail on
-// the download. keys is the listing of archived files a retention pass already
-// made; an entry it lacks is dropped only once a direct look confirms the
-// manifest is gone, since a file archived after the listing is in the index
-// and not in the listing.
-func DropDanglingIndexEntries(
-	ctx context.Context, store DanglingStore, objectStore mysqlv1alpha1.S3ObjectStore, clusterName string,
-	keys []BinlogKeys,
+// The index can list a deleted file when it was loaded from a copy older than
+// the request that dropped it (a stale read at promotion, or an archiver that
+// predates design 047). keys is the listing of archived files the retention
+// pass already made; an entry it lacks is requested only once a direct look
+// confirms the manifest is gone, since a file archived after the listing is in
+// the index and not in the listing.
+func RequestDanglingIndexEntries(
+	ctx context.Context, store Exister, objectStore mysqlv1alpha1.S3ObjectStore, clusterName string,
+	keys []BinlogKeys, index *ArchiveIndex, request *RetentionRequest,
 ) (int, error) {
+	if index == nil {
+		return 0, nil
+	}
 	listed := make(map[BinlogKeys]struct{}, len(keys))
 	for _, k := range keys {
 		listed[k] = struct{}{}
 	}
-	key := ArchiveIndexKey(objectStore, clusterName)
-	var index ArchiveIndex
-	if _, exists, err := store.GetJSONVersion(ctx, objectStore.Bucket, key, &index); err != nil || !exists {
-		return 0, err
-	}
-	dangling := map[string]map[string]struct{}{}
 	count := 0
 	for _, seg := range index.Segments {
 		for _, name := range seg.Binlogs {
@@ -398,15 +463,9 @@ func DropDanglingIndexEntries(
 			if exists {
 				continue
 			}
-			if dangling[seg.ServerUUID] == nil {
-				dangling[seg.ServerUUID] = map[string]struct{}{}
-			}
-			dangling[seg.ServerUUID][name] = struct{}{}
+			request.AddDangling(seg.ServerUUID, name)
 			count++
 		}
 	}
-	if count == 0 {
-		return 0, nil
-	}
-	return count, rewriteArchiveIndex(ctx, store, objectStore.Bucket, key, RetentionPlan{DeletedBinlogs: dangling})
+	return count, nil
 }

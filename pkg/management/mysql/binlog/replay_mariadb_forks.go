@@ -180,7 +180,13 @@ func CheckMariadbAuthors(files []PositionalFile, domain uint32, anchorSeq uint64
 // archived transaction, not the sequence just before the first one past the
 // target, stops short of a gap there the way MySQL's --stop-datetime does; a
 // gap below the bound is still crossed, and replay refuses it.
+//
+// Event stamps are whole seconds, so the target is cut at its second, as
+// MySQL's --stop-datetime is (stopDatetimeLayout): a transaction stamped in the
+// target's own second may have committed after the target, and none of them is
+// replayed. Replay can stop up to a second early, never late.
 func seqBeforeTime(files []PositionalFile, domain uint32, anchorSeq, highest uint64, target time.Time) uint64 {
+	target = target.Truncate(time.Second)
 	first := highest + 1
 	for _, f := range files {
 		for _, b := range f.Boundaries {

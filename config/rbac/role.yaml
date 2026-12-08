@@ -30,12 +30,32 @@ rules:
   - get
 - apiGroups:
   - ""
+  resources:
+  - persistentvolumes
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ""
   - events.k8s.io
   resources:
   - events
   verbs:
   - create
   - patch
+- apiGroups:
+  - apps
+  resources:
+  - deployments
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
 - apiGroups:
   - batch
   resources:
@@ -89,6 +109,7 @@ rules:
   - mysql.cnmsql.co
   resources:
   - backups
+  - poolers
   verbs:
   - create
   - delete
@@ -105,6 +126,7 @@ rules:
   - databases/finalizers
   - databaseusers/finalizers
   - logicalrestores/finalizers
+  - poolers/finalizers
   verbs:
   - update
 - apiGroups:
@@ -115,6 +137,7 @@ rules:
   - databases/status
   - databaseusers/status
   - logicalrestores/status
+  - poolers/status
   - scheduledbackups/status
   verbs:
   - get
@@ -167,4 +190,24 @@ rules:
   - list
   - patch
   - update
+  - watch
+- apiGroups:
+  - snapshot.storage.k8s.io
+  resources:
+  - volumesnapshotclasses
+  - volumesnapshotcontents
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - snapshot.storage.k8s.io
+  resources:
+  - volumesnapshots
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
   - watch

@@ -69,7 +69,7 @@ func (a *archiveFake) reads() int {
 
 func expiredNames(t *testing.T, a *archiveFake, files []ArchivedBinlog, horizon time.Time) []string {
 	t.Helper()
-	expired, err := ExpiredBinlogs(context.Background(), a.reader, files, horizon)
+	expired, err := ExpiredBinlogs(context.Background(), a.reader, files, horizon, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +218,7 @@ func TestExpiredBinlogsReportsAManifestItCannotRead(t *testing.T) {
 	files := hourly(a, "u", 1)
 	a.failOn = files[0].Keys.ManifestKey
 
-	_, err := ExpiredBinlogs(context.Background(), a.reader, files, expiryEpoch.Add(100*time.Hour))
+	_, err := ExpiredBinlogs(context.Background(), a.reader, files, expiryEpoch.Add(100*time.Hour), nil)
 	if err == nil {
 		t.Fatal("no error for a manifest that could not be read")
 	}
@@ -287,7 +287,7 @@ func TestApplyBinlogExpiryDeletesFilesConcurrentlyAndEachManifestLast(t *testing
 		plan.DeleteBinlogKeys = append(plan.DeleteBinlogKeys, name, name+".json")
 	}
 	store := mysqlv1alpha1.S3ObjectStore{Bucket: "binlogs", Path: "archive"}
-	if err := ApplyBinlogExpiry(context.Background(), testClient(t, srv.URL), store, "demo", plan); err != nil {
+	if err := ApplyBinlogExpiry(context.Background(), testClient(t, srv.URL), store, plan); err != nil {
 		t.Fatal(err)
 	}
 

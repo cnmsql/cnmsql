@@ -44,15 +44,6 @@ func (c *crashStore) PutJSON(ctx context.Context, bucket, key string, v any) err
 	return c.memStore.PutJSON(ctx, bucket, key, v)
 }
 
-// PutJSONIf is the index's write path; it crashes the same way.
-func (c *crashStore) PutJSONIf(ctx context.Context, bucket, key string, v any, etag string) error {
-	if !c.tripped && c.failPutSub != "" && strings.Contains(key, c.failPutSub) {
-		c.tripped = true
-		return errors.New("simulated crash before write")
-	}
-	return c.memStore.PutJSONIf(ctx, bucket, key, v, etag)
-}
-
 func (c *crashStore) Upload(ctx context.Context, bucket, key string, r io.Reader, size int64, ct string) error {
 	if !c.tripped && c.failUploadSub != "" && strings.Contains(key, c.failUploadSub) {
 		// The bytes land in the store, then the process dies before the manifest.
@@ -126,8 +117,9 @@ func TestResumeAfterManifestCrashReArchives(t *testing.T) {
 // The segment's covered GTID set must never claim file 1's range (1-3) while its
 // file list cannot name file 1: recovery reads seg.Binlogs, so a covered range
 // with no backing file is a silent replay gap. After the fix, the index advances
-// the file name and its coverage together, so the segment reports only what it can
-// actually replay (file 2, 4-6) rather than a phantom 1-6.
+// the file name and its coverage together, so the segment never reports coverage
+// it cannot replay. The restarted primary catches its segment up from the
+// status and manifests (design 047), so file 1 comes back with its coverage.
 func TestIndexCoverageNeverOutrunsFileList(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -158,12 +150,10 @@ func TestIndexCoverageNeverOutrunsFileList(t *testing.T) {
 	}
 
 	seg := readSegment(t, mem, a2)
-	// The segment must not claim file 1's GTIDs while its list cannot name file 1.
-	if slices.Contains(seg.Binlogs, "binlog.000001") {
-		t.Fatalf("binlog.000001 unexpectedly in seg.Binlogs = %v", seg.Binlogs)
+	if want := []string{"binlog.000001", "binlog.000002"}; !slices.Equal(seg.Binlogs, want) {
+		t.Fatalf("seg.Binlogs = %v, want %v", seg.Binlogs, want)
 	}
-	if seg.GTIDSet != testUUID+":4-6" {
-		t.Fatalf("seg covered = %q, want %s:4-6 (must not include unlisted file 1's 1-3)",
-			seg.GTIDSet, testUUID)
+	if seg.GTIDSet != testUUID+":1-6" {
+		t.Fatalf("seg covered = %q, want %s:1-6", seg.GTIDSet, testUUID)
 	}
 }

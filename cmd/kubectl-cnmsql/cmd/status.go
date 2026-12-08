@@ -732,6 +732,14 @@ func instanceRole(c *mysqlv1alpha1.Cluster, name, primary string, st *webserver.
 		}
 	}
 	if name == primary {
+		// The live semi-sync flag (design 044): a primary that fell back to
+		// asynchronous replication says so, and a fenced one says writes stop.
+		switch {
+		case st != nil && st.SemiSyncReadOnlyEngaged:
+			return plugin.Bold("Primary").String() + " " + plugin.Red("(async, read-only)").String()
+		case st != nil && st.SemiSync.SourceActive != nil && !*st.SemiSync.SourceActive:
+			return plugin.Bold("Primary").String() + " " + plugin.Yellow("(async fallback)").String()
+		}
 		return plugin.Bold("Primary").String()
 	}
 	switch {
@@ -777,6 +785,10 @@ func instanceHealth(c *mysqlv1alpha1.Cluster, pod *corev1.Pod, live *instanceSta
 		return plugin.Red("Unreachable").String()
 	case live.Status.InPlaceUpgrading:
 		return plugin.Yellow("Upgrading").String()
+	case live.Status.SnapshotHold != nil:
+		// A volume snapshot holds a global read lock here (design 045); a
+		// held replica's applier is stopped, so it also reads as not ready.
+		return plugin.Yellow("Snapshot hold (" + live.Status.SnapshotHold.BackupName + ")").String()
 	case !plugin.PodReady(pod) || !live.Status.IsReady:
 		return plugin.Yellow("Not ready").String()
 	default:

@@ -26,6 +26,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -54,6 +55,10 @@ type HTTPControlClient struct {
 	// open for good: thousands of them OOMKilled the operator.
 	transportsMu sync.Mutex
 	transports   map[string]cachedTransport
+
+	// poolerTransport is the plain-HTTP Transport shared by PoolerApplied
+	// calls; guarded by transportsMu.
+	poolerTransport *http.Transport
 }
 
 // cachedTransport is a Transport and the Secret versions it was built from.
@@ -111,6 +116,67 @@ func (c *HTTPControlClient) ListUsers(ctx context.Context, cluster *mysqlv1alpha
 		return nil, err
 	}
 	return &result, nil
+}
+
+// ListPoolerUsers reads GET /pooler/users from the named instance with the
+// operator's identity. The response carries password hashes: callers keep only
+// the skipped list and must never log, store or cache the users.
+func (c *HTTPControlClient) ListPoolerUsers(ctx context.Context, cluster *mysqlv1alpha1.Cluster, instanceName string) (*user.PoolerUsersResponse, error) {
+	var result user.PoolerUsersResponse
+	if err := c.fetch(ctx, cluster, instanceName, "/pooler/users", &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+// poolerAppliedTimeout bounds a pooler pod's /applied call: a slow pod only
+// delays RoutingApplied, so it is reported pending rather than waited on.
+const poolerAppliedTimeout = 2 * time.Second
+
+// poolerAppliedMaxBytes caps the /applied body; it is a hex SHA-256.
+const poolerAppliedMaxBytes = 256
+
+// PoolerApplied returns the routing hash a pooler pod last applied, from the
+// unauthenticated GET http://<podIP>:8081/applied of its health server. The
+// endpoint carries only that hash.
+func (c *HTTPControlClient) PoolerApplied(ctx context.Context, podIP string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, poolerAppliedTimeout)
+	defer cancel()
+	url := "http://" + net.JoinHostPort(podIP, strconv.Itoa(poolerHealthPort)) + "/applied"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return "", err
+	}
+	httpClient := &http.Client{Transport: c.plainTransport(), Timeout: poolerAppliedTimeout}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("pooler /applied returned %s", resp.Status)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, poolerAppliedMaxBytes))
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(body)), nil
+}
+
+// plainTransport returns the shared Transport for pooler health calls, so
+// repeated calls reuse connections instead of leaking one per call.
+func (c *HTTPControlClient) plainTransport() *http.Transport {
+	c.transportsMu.Lock()
+	defer c.transportsMu.Unlock()
+	if c.poolerTransport == nil {
+		c.poolerTransport = &http.Transport{
+			DialContext:     c.dialContext,
+			IdleConnTimeout: controlIdleConnTimeout,
+		}
+	}
+	return c.poolerTransport
 }
 
 // CreateDatabase creates a MySQL schema on the named instance.
@@ -215,6 +281,91 @@ func (c *HTTPControlClient) UpgradeInstanceManager(ctx context.Context, cluster 
 		return fmt.Errorf("instance /instance/manager/upgrade returned %s: %s", resp.Status, bytes.TrimSpace(body))
 	}
 	return nil
+}
+
+// snapshotRequestTimeout bounds a snapshot begin: stopping the applier and
+// taking FLUSH TABLES WITH READ LOCK wait on running transactions, up to the
+// instance's own lock wait bound.
+const snapshotRequestTimeout = 45 * time.Second
+
+// BeginSnapshot asks the named instance to hold itself consistent for a volume
+// snapshot and returns the anchor read under the hold.
+func (c *HTTPControlClient) BeginSnapshot(
+	ctx context.Context, cluster *mysqlv1alpha1.Cluster, instanceName string, req webserver.SnapshotBeginRequest,
+) (*webserver.SnapshotAnchor, error) {
+	resp, err := c.snapshotCall(ctx, cluster, instanceName, "/cluster/snapshot/begin", req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var anchor webserver.SnapshotAnchor
+	if err := json.NewDecoder(resp.Body).Decode(&anchor); err != nil {
+		return nil, err
+	}
+	return &anchor, nil
+}
+
+// EndSnapshot releases the named instance's hold for a Backup.
+func (c *HTTPControlClient) EndSnapshot(
+	ctx context.Context, cluster *mysqlv1alpha1.Cluster, instanceName string, req webserver.SnapshotEndRequest,
+) error {
+	resp, err := c.snapshotCall(ctx, cluster, instanceName, "/cluster/snapshot/end", req)
+	if err != nil {
+		return err
+	}
+	return resp.Body.Close()
+}
+
+// SnapshotState reads the named instance's hold and fence state.
+func (c *HTTPControlClient) SnapshotState(
+	ctx context.Context, cluster *mysqlv1alpha1.Cluster, instanceName string,
+) (*webserver.SnapshotState, error) {
+	var state webserver.SnapshotState
+	if err := c.fetch(ctx, cluster, instanceName, "/cluster/snapshot", &state); err != nil {
+		return nil, err
+	}
+	return &state, nil
+}
+
+// snapshotCall POSTs to a snapshot route and maps its refusals back to the
+// webserver errors, so the reconciler can tell an expired hold from a failure.
+func (c *HTTPControlClient) snapshotCall(
+	ctx context.Context, cluster *mysqlv1alpha1.Cluster, instanceName, path string, body any,
+) (*http.Response, error) {
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.doRaw(ctx, cluster, instanceName, http.MethodPost, path, bytes.NewReader(payload),
+		map[string]string{"Content-Type": "application/json"}, snapshotRequestTimeout)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusOK {
+		return resp, nil
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var detail struct {
+		Error string `json:"error"`
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if json.Unmarshal(raw, &detail) != nil || detail.Error == "" {
+		detail.Error = strings.TrimSpace(string(raw))
+	}
+	var sentinel error
+	switch resp.StatusCode {
+	case http.StatusConflict:
+		sentinel = webserver.ErrSnapshotHoldConflict
+	case http.StatusNotFound:
+		sentinel = webserver.ErrSnapshotNotHeld
+	case http.StatusGone:
+		sentinel = webserver.ErrSnapshotHoldExpired
+	case http.StatusBadRequest:
+		sentinel = webserver.ErrInvalidSnapshotRequest
+	default:
+		return nil, fmt.Errorf("instance %s returned %s: %s", path, resp.Status, detail.Error)
+	}
+	return nil, fmt.Errorf("instance %s: %w: %s", path, sentinel, detail.Error)
 }
 
 // action POSTs a JSON body to an instance control endpoint and treats any

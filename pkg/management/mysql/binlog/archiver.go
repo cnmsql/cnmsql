@@ -17,7 +17,6 @@ limitations under the License.
 package binlog
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -25,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	mysqlv1alpha1 "github.com/cnmsql/cnmsql/api/v1alpha1"
@@ -42,20 +42,24 @@ var ErrCollision = errors.New("binlog: archive key already holds a different obj
 // then it does not know the generation that fences its index writes.
 var ErrNotCurrentPrimary = errors.New("binlog: the cluster does not name this instance its current primary yet")
 
+// ErrSuperseded is returned by a primary index write when the stored index
+// carries a newer primary generation: another primary owns the index now, and
+// this one was demoted and is finishing a pass.
+var ErrSuperseded = errors.New("binlog: a newer primary writes the archive index")
+
 // AuthoritySource reports the status.currentPrimaryGeneration of this instance
 // while its Cluster view names it status.currentPrimary; ok is false otherwise.
 type AuthoritySource func() (generation int64, ok bool)
 
 // Store is the subset of objectstore.Client the archiver needs. It is an
-// interface so the archiver is unit-testable with an in-memory fake. The index
-// is written through its versioned methods (objectstore.UpdateArchiveIndex),
-// since the primary, a draining former primary and retention all write it.
+// interface so the archiver is unit-testable with an in-memory fake.
 type Store interface {
 	Upload(ctx context.Context, bucket, key string, r io.Reader, size int64, contentType string) error
 	PutJSON(ctx context.Context, bucket, key string, v any) error
 	GetJSON(ctx context.Context, bucket, key string, v any) error
+	GetJSONIfExists(ctx context.Context, bucket, key string, v any) (bool, error)
 	Exists(ctx context.Context, bucket, key string) (bool, error)
-	objectstore.VersionedStore
+	ListObjects(ctx context.Context, bucket, prefix string, recursive bool) ([]objectstore.ObjectInfo, error)
 }
 
 // Scanner extracts a file's GTID/timestamp summary. The real implementation
@@ -91,26 +95,31 @@ type Archiver struct {
 	// disowned tail is deferred forever, and decoding it with mysqlbinlog on
 	// every tick would cost a full read of the file every poll interval.
 	deferredScans map[string]scannedStamp
-	// indexed memoizes the files that belong in this instance's index segment:
-	// the ones this process added, and the ones the index listed when the memo
-	// was seeded. A file whose manifest landed but whose index write failed is
-	// archived yet unindexed, and recovery reads the index: such a file has to
-	// count as advanced so the pass folds it in. indexSeeded is false until the
-	// memo is seeded from one index read, and again after any failed index
-	// write, since the index may then lack files the memo cannot name. Every
-	// index write also checks the memo against the copy it read (see
-	// restoreDropped).
-	indexed     map[string]bool
-	indexSeeded bool
+	// index is the archive index as this primary last wrote it. The writable
+	// primary is the index's only writer (design 047): it loads the index once
+	// per writable stretch (see loadIndex) and from then on its copy is the
+	// truth, so a stale read on a store without read-after-write consistency
+	// can never erase an entry. nil until loaded, and again once the instance
+	// stops being writable or a newer primary took the index over. indexStored
+	// is false while no index exists in the store.
+	index       *objectstore.ArchiveIndex
+	indexStored bool
+	// request and disowned are the retention request and the dead-branch
+	// record as last read, applied on every index write; refreshedAt is when
+	// they were read and the other segments last caught up (see refresh).
+	request     objectstore.RetentionRequest
+	disowned    objectstore.ArchiveDisowned
+	refreshedAt time.Time
+	// retired holds this segment's files retention expired, with their GTID
+	// sets: they left the index for good, and the archiver neither lists nor
+	// ships them again while they stay on disk (see notePosted).
+	retired map[string]string
 	// skipCovered makes the primary leave out the binlogs whose transactions
 	// the archive already holds (see archiveCovers). covered memoizes the scan
 	// of the files left out, which are judged again on every pass: the
-	// coverage can shrink. coverage is the archive coverage last read, at
-	// coverageAt.
+	// coverage can shrink.
 	skipCovered bool
 	covered     map[string]scannedStamp
-	coverage    string
-	coverageAt  time.Time
 }
 
 // scannedStamp is a scan result together with the identity of the file it was
@@ -214,8 +223,8 @@ func NewArchiver(opts ArchiverOptions) (*Archiver, error) {
 		forks:         opts.Forks,
 		authority:     opts.Authority,
 		verified:      make(map[string]archivedStamp),
+		retired:       make(map[string]string),
 		deferredScans: make(map[string]scannedStamp),
-		indexed:       make(map[string]bool),
 
 		skipCovered: opts.SkipCovered,
 		covered:     make(map[string]scannedStamp),
@@ -318,10 +327,12 @@ func (a *Archiver) Authority() (int64, bool) {
 }
 
 // DrainPending is ArchivePending for a former primary draining the tail it
-// stranded: every file to upload must pass allow first, and the index writes
-// run no fork check. A demoted instance is not the authority on what the
-// surviving timeline holds; judging the live primary's segment against its own
-// executed set would record transactions it simply has not replicated yet.
+// stranded: every file to upload must pass allow first, and it never writes
+// the index. The primary is the index's only writer and folds the drained files
+// in from this segment's status (see catchUp). A demoted instance is not the
+// authority on what the surviving timeline holds either; judging the live
+// primary's segment against its own executed set would record transactions it
+// simply has not replicated yet.
 func (a *Archiver) DrainPending(ctx context.Context, logs []BinaryLog, allow FileFilter) (ArchiveResult, error) {
 	return a.archivePending(ctx, logs, allow, &forkPass{})
 }
@@ -334,6 +345,11 @@ func (a *Archiver) archivePending(
 ) (result ArchiveResult, err error) {
 	bucket := a.objectStore.Bucket
 
+	if pass.primary {
+		if err := a.loadIndex(ctx); err != nil {
+			return ArchiveResult{}, err
+		}
+	}
 	status, err := a.loadStatus(ctx, bucket)
 	if err != nil {
 		return ArchiveResult{}, err
@@ -352,11 +368,21 @@ func (a *Archiver) archivePending(
 	defer func() { result.ForkCheck = pass.report }()
 	archivable := Archivable(logs)
 	a.forgetCovered(archivable)
+	a.forgetRetired(archivable)
 	for _, l := range archivable {
 		select {
 		case <-ctx.Done():
 			return result, ctx.Err()
 		default:
+		}
+
+		if gtids, ok := a.retired[l.Name]; ok {
+			// Expired and out of the index: nothing to ship or list. The purge
+			// gate may still recycle it, once replicas applied it.
+			if gtids != "" {
+				result.Files = append(result.Files, ArchivedFile{Name: l.Name, GTIDSet: gtids})
+			}
+			continue
 		}
 
 		meta, archived, deferred, err := a.archiveFile(ctx, bucket, l, allow)
@@ -379,15 +405,6 @@ func (a *Archiver) archivePending(
 		}
 		result.Files = append(result.Files, ArchivedFile{Name: l.Name, GTIDSet: meta.GTIDSet})
 
-		// A file that was already archived is only known to be indexed once the
-		// memo is seeded; seeding costs one index read, so it waits for the first
-		// file that needs it.
-		if !archived && !a.indexed[l.Name] {
-			if err := a.seedIndexed(ctx, bucket); err != nil {
-				return result, err
-			}
-		}
-
 		// Whether freshly archived or already present, fold its coverage into the
 		// segment frontier so a resumed pass converges.
 		fileSet := a.newSet()
@@ -403,9 +420,10 @@ func (a *Archiver) archivePending(
 		// between the manifest and the status write lands here with coverage still
 		// missing, which makes the union change and the writes happen. One between
 		// the status and the index write leaves the coverage recorded but the file
-		// unindexed, which the indexed memo catches.
+		// out of the primary's index, which the check against it catches.
 		advanced := archived || covered.String() != priorCovered ||
-			(status.FirstGTID == "" && meta.FirstGTID != "") || !a.indexed[l.Name]
+			(status.FirstGTID == "" && meta.FirstGTID != "") ||
+			(pass.primary && !a.index.Lists(a.serverUUID, l.Name) && !a.request.Names(a.serverUUID, l.Name))
 
 		result.LastArchivedBinlog = l.Name
 		if meta.LastGTID != "" {
@@ -419,8 +437,15 @@ func (a *Archiver) archivePending(
 		if status.FirstGTID == "" && meta.FirstGTID != "" {
 			status.FirstGTID = meta.FirstGTID
 		}
-		status.LastArchivedBinlog = result.LastArchivedBinlog
-		status.LastArchivedGTID = result.LastArchivedGTID
+		// The status names the segment's newest file, which the primary's
+		// catch-up walks to (see catchUp): an older file shipped again (one
+		// retention found dangling) must not move it back.
+		if !olderBinlog(l.Name, status.LastArchivedBinlog) {
+			status.LastArchivedBinlog = l.Name
+			if meta.LastGTID != "" {
+				status.LastArchivedGTID = meta.LastGTID
+			}
+		}
 		status.CoveredGTIDSet = result.CoveredGTIDSet
 		if !advanced {
 			continue
@@ -430,37 +455,15 @@ func (a *Archiver) archivePending(
 		if err := a.store.PutJSON(ctx, bucket, statusKey, status); err != nil {
 			return result, fmt.Errorf("binlog: writing archive status: %w", err)
 		}
-		if err := a.updateIndex(ctx, bucket, status, meta, pass); err != nil {
-			a.indexSeeded = false
+		if !pass.primary {
+			continue
+		}
+		if err := a.updateIndex(ctx, status, meta, pass); err != nil {
 			return result, err
 		}
-		a.indexed[l.Name] = true
 	}
 
 	return result, nil
-}
-
-// seedIndexed seeds the indexed memo from the archive index, once per process
-// and again after a failed index write.
-func (a *Archiver) seedIndexed(ctx context.Context, bucket string) error {
-	if a.indexSeeded {
-		return nil
-	}
-	var index objectstore.ArchiveIndex
-	key := objectstore.ArchiveIndexKey(a.objectStore, a.clusterName)
-	_, exists, err := a.store.GetJSONVersion(ctx, bucket, key, &index)
-	if err != nil {
-		return fmt.Errorf("binlog: reading archive index: %w", err)
-	}
-	// Merged, not replaced: the copy just read may be a stale one, and the
-	// files this process added must stay known (see restoreDropped).
-	if seg, ok := index.Segment(a.serverUUID); exists && ok {
-		for _, name := range seg.Binlogs {
-			a.indexed[name] = true
-		}
-	}
-	a.indexSeeded = true
-	return nil
 }
 
 // archiveFile archives a single rotated file. It returns the file's manifest,
@@ -660,52 +663,418 @@ func (a *Archiver) loadStatus(ctx context.Context, bucket string) (objectstore.A
 // Folding only fileGTIDSet — the coverage of the file being added — keeps the two
 // in lockstep. Union is idempotent, so retries and resumes are safe.
 func (a *Archiver) updateIndex(
-	ctx context.Context, bucket string, status objectstore.ArchiveStatus, file objectstore.BinlogMetadata, pass *forkPass,
+	ctx context.Context, status objectstore.ArchiveStatus, file objectstore.BinlogMetadata, pass *forkPass,
 ) error {
-	key := objectstore.ArchiveIndexKey(a.objectStore, a.clusterName)
-	// The fold re-runs on a fresh copy whenever another writer got in first,
-	// so it is a pure function of the index it is handed.
-	err := objectstore.UpdateArchiveIndex(ctx, a.store, bucket, key,
-		func(index *objectstore.ArchiveIndex, _ bool) (bool, error) {
-			// Restore before folding: the oldest file the copy lists is what
-			// tells an expired file from a dropped one, and the file being
-			// added must not be the one that sets it.
-			if _, err := a.restoreDropped(ctx, bucket, index); err != nil {
-				return false, err
-			}
+	err := a.writeIndex(ctx, pass.generation, func(index *objectstore.ArchiveIndex) (bool, error) {
+		// A file the request names stays out until retention withdraws it:
+		// listed again, the next write would drop it, and retention deletes a
+		// file only in the moments the index does not list it.
+		if !a.request.Names(a.serverUUID, file.BinlogName) {
 			if err := a.foldFile(index, status, file); err != nil {
 				return false, err
 			}
-			if pass.primary && pass.generation > index.Generation {
-				index.Generation = pass.generation
-			}
-			// This write carries a fresh copy of the index anyway, so check the
-			// seams on it: a fork that landed late, or a record lost to a racing
-			// writer, is caught on the primary's next write.
-			_, report := a.checkForks(ctx, index, pass)
-			if report.Checked {
-				index.ForkCheck = &objectstore.ArchiveForkCheck{CheckedAt: report.CheckedAt, CheckedBy: a.forkIdentity()}
-			}
-			pass.report = &report
-			return true, nil
-		})
+		}
+		if pass.generation > index.Generation {
+			index.Generation = pass.generation
+		}
+		// This write carries the index anyway, so check the seams on it: a
+		// fork that landed late is caught on the primary's next write.
+		_, report := a.checkForks(ctx, index, pass)
+		if report.Checked {
+			index.ForkCheck = &objectstore.ArchiveForkCheck{CheckedAt: report.CheckedAt, CheckedBy: a.forkIdentity()}
+		}
+		pass.report = &report
+		return true, nil
+	})
+	if errors.Is(err, ErrSuperseded) {
+		pass.report = &ForkReport{Superseded: true}
+	}
 	if err != nil {
 		return fmt.Errorf("binlog: updating archive index: %w", err)
 	}
 	return nil
 }
 
+// loadIndex loads the archive index into memory once per writable stretch and
+// catches it up with every segment's status (see catchUp): the copy read may be
+// a stale one, older than the last writes of this or a former primary.
+func (a *Archiver) loadIndex(ctx context.Context) error {
+	if a.index != nil {
+		return nil
+	}
+	var index objectstore.ArchiveIndex
+	key := objectstore.ArchiveIndexKey(a.objectStore, a.clusterName)
+	exists, err := a.store.GetJSONIfExists(ctx, a.objectStore.Bucket, key, &index)
+	if err != nil {
+		return fmt.Errorf("binlog: reading archive index: %w", err)
+	}
+	if _, err := a.catchUp(ctx, &index, true); err != nil {
+		return err
+	}
+	// What the operator posted is read with the index, so the first pass of a
+	// writable stretch already leaves out the files retention asked to drop.
+	request, record, err := a.readPosted(ctx)
+	if err != nil {
+		return err
+	}
+	a.index, a.indexStored = &index, exists
+	a.notePosted(request, record)
+	return nil
+}
+
+// ForgetIndex drops the in-memory index. An instance that stops being writable
+// is no longer the index's writer, and one promoted again loads it afresh.
+func (a *Archiver) ForgetIndex() {
+	a.index, a.indexStored = nil, false
+	a.request, a.disowned, a.refreshedAt = objectstore.RetentionRequest{}, objectstore.ArchiveDisowned{}, time.Time{}
+}
+
+// indexRefresh bounds how often the primary reads what the operator posted
+// for the index and catches up the other segments. An idle primary retries a
+// fork check it cannot run on every tick, and these reads must not follow it;
+// retention posts once an hour.
+const indexRefresh = 5 * time.Minute
+
+// writeIndex applies mutate to a copy of the in-memory index, together with
+// what the operator asked for and the other segments archived (see refresh),
+// and writes it. The copy
+// becomes the in-memory index once the write succeeded, so a failed write is
+// retried with the same change on the next pass. mutate reports whether there
+// is anything to write.
+//
+// Before writing it reads the stored index for its generation alone: a newer
+// one means a newer primary owns the index, and this one stops writing it
+// (ErrSuperseded). A stale read only shows an older generation, so the fence
+// never fires wrongly. A copy loaded with a newer generation is refused the
+// same way, and reloaded on the next pass.
+func (a *Archiver) writeIndex(
+	ctx context.Context, generation int64, mutate func(*objectstore.ArchiveIndex) (bool, error),
+) error {
+	if err := a.loadIndex(ctx); err != nil {
+		return err
+	}
+	// A copy a newer generation stamped is not this primary's to write back,
+	// whatever the stored index says by now: writing it would republish that
+	// generation, and fence this primary out of its own index.
+	if a.index.Generation > generation {
+		a.ForgetIndex()
+		return ErrSuperseded
+	}
+	next, err := a.index.Clone()
+	if err != nil {
+		return err
+	}
+	refreshed, err := a.refresh(ctx, next)
+	if err != nil {
+		return err
+	}
+	requested, err := a.applyRequests(next)
+	if err != nil {
+		return err
+	}
+	write, err := mutate(next)
+	if err != nil {
+		return err
+	}
+	if !write && !requested && !refreshed {
+		return nil
+	}
+	bucket := a.objectStore.Bucket
+	key := objectstore.ArchiveIndexKey(a.objectStore, a.clusterName)
+	var stored struct {
+		Generation int64 `json:"generation"`
+	}
+	if _, err := a.store.GetJSONIfExists(ctx, bucket, key, &stored); err != nil {
+		return fmt.Errorf("binlog: reading archive index generation: %w", err)
+	}
+	if stored.Generation > generation {
+		a.ForgetIndex()
+		return ErrSuperseded
+	}
+	next.ClusterName = a.clusterName
+	if a.clusterUID != nil {
+		if uid := a.clusterUID(); uid != "" {
+			next.ClusterUID = uid
+		}
+	}
+	next.UpdatedAt = a.now()
+	if err := a.store.PutJSON(ctx, bucket, key, next); err != nil {
+		return fmt.Errorf("binlog: writing archive index: %w", err)
+	}
+	a.index, a.indexStored = next, true
+	return nil
+}
+
+// refresh reads, at most once per indexRefresh, what the operator posted for
+// the index through the objects it alone writes (design 047): the files
+// retention wants dropped, and the transactions dead-branch base backups hold.
+// It also catches up the other segments, whose drained files (MariaDB) only
+// reach the index this way. It reports whether the catch-up folded anything.
+// The operator rebuilds its objects or only grows them, so a stale copy read
+// here only delays a change.
+func (a *Archiver) refresh(ctx context.Context, index *objectstore.ArchiveIndex) (bool, error) {
+	if !a.refreshedAt.IsZero() && a.now().Sub(a.refreshedAt) < indexRefresh {
+		return false, nil
+	}
+	request, record, err := a.readPosted(ctx)
+	if err != nil {
+		return false, err
+	}
+	caught, err := a.catchUp(ctx, index, false)
+	if err != nil {
+		return false, err
+	}
+	a.notePosted(request, record)
+	return caught, nil
+}
+
+// readPosted reads the retention request and the dead-branch record the
+// operator posted for the index.
+func (a *Archiver) readPosted(ctx context.Context) (objectstore.RetentionRequest, objectstore.ArchiveDisowned, error) {
+	bucket := a.objectStore.Bucket
+	var request objectstore.RetentionRequest
+	if _, err := a.store.GetJSONIfExists(ctx, bucket,
+		objectstore.RetentionRequestKey(a.objectStore, a.clusterName), &request); err != nil {
+		return request, objectstore.ArchiveDisowned{}, fmt.Errorf("binlog: reading retention request: %w", err)
+	}
+	var record objectstore.ArchiveDisowned
+	if _, err := a.store.GetJSONIfExists(ctx, bucket,
+		objectstore.DisownedRecordKey(a.objectStore, a.clusterName), &record); err != nil {
+		return request, record, fmt.Errorf("binlog: reading dead-branch record: %w", err)
+	}
+	return request, record, nil
+}
+
+// notePosted adopts what the operator posted (see readPosted), and acts on
+// what the request says about this segment's own files:
+//
+//   - an expired file is retired: it never comes back to the index, and is not
+//     shipped again once retention deleted it, while mysqld keeps it on disk;
+//   - a dangling one (its manifest is gone) is proven again against the store
+//     on the next pass, which ships it again if it is still on disk. Retention
+//     withdraws it once its manifest is back, and the next pass lists it.
+func (a *Archiver) notePosted(request objectstore.RetentionRequest, record objectstore.ArchiveDisowned) {
+	a.request, a.disowned, a.refreshedAt = request, record, a.now()
+	for _, name := range request.Binlogs[a.serverUUID] {
+		stamp, proven := a.verified[name]
+		delete(a.verified, name)
+		if request.IsDangling(a.serverUUID, name) {
+			// A request written before retention told the two apart may have
+			// retired it: a dangling file is shipped again, not retired.
+			delete(a.retired, name)
+			continue
+		}
+		if _, ok := a.retired[name]; ok {
+			continue
+		}
+		// The GTID set lets the purge gate recycle the file; one never proven
+		// in this process is left to mysqld's own expiry.
+		gtids := ""
+		if proven {
+			gtids = stamp.meta.GTIDSet
+		}
+		a.retired[name] = gtids
+	}
+}
+
+// forgetRetired drops the retired files that are no longer on disk.
+func (a *Archiver) forgetRetired(listed []BinaryLog) {
+	if len(a.retired) == 0 {
+		return
+	}
+	present := make(map[string]struct{}, len(listed))
+	for _, l := range listed {
+		present[l.Name] = struct{}{}
+	}
+	for name := range a.retired {
+		if _, ok := present[name]; !ok {
+			delete(a.retired, name)
+		}
+	}
+}
+
+// olderBinlog reports whether binlog name comes before than in sequence.
+func olderBinlog(name, than string) bool {
+	n, err := ParseSequence(name)
+	if err != nil {
+		return false
+	}
+	t, err := ParseSequence(than)
+	return err == nil && n < t
+}
+
+// applyRequests applies the retention request and the dead-branch record last
+// read (see refresh) and reports whether the index changed. Both are
+// idempotent, so applying them on every write costs nothing once done.
+func (a *Archiver) applyRequests(index *objectstore.ArchiveIndex) (bool, error) {
+	dropped := a.request.Apply(index)
+	grew := false
+	if a.disowned.GTIDSet != "" || len(a.disowned.Ranges) > 0 {
+		if index.Disowned == nil {
+			index.Disowned = &objectstore.ArchiveDisowned{}
+		}
+		var err error
+		if grew, err = objectstore.MergeDisowned(index.Disowned, &a.disowned); err != nil {
+			return false, fmt.Errorf("binlog: merging dead-branch record: %w", err)
+		}
+	}
+	if dropped {
+		if err := a.recomputeCovered(index); err != nil {
+			return false, err
+		}
+	}
+	return dropped || grew, nil
+}
+
+// catchUp folds into the index the files segments archived that it does not
+// list yet, and reports whether it folded any. Each segment's status, written
+// before its index write, names its last archived file, and every archived file
+// has a manifest; a file between the last one the index lists and the status's
+// is folded in when its manifest is there. A file the status covers without a
+// manifest was left out (see archiveCovers) and stays out.
+//
+// It covers every segment with a directory in the archive, found by one
+// delimiter listing, not only those the index lists: a stale copy can predate
+// a segment entirely (a former primary's first writes just before a failover),
+// and nothing else would ever name it. A segment the index lacks is rebuilt
+// walking back from its status's last file while manifests exist; one whose
+// files retention all deleted has none, and stays out. With own, this
+// instance's segment is caught up too. Files retention asked to drop come back
+// this way only until the next write applies the request again.
+func (a *Archiver) catchUp(ctx context.Context, index *objectstore.ArchiveIndex, own bool) (bool, error) {
+	uuids := make([]string, 0, len(index.Segments)+1)
+	for _, seg := range index.Segments {
+		if own || seg.ServerUUID != a.serverUUID {
+			uuids = append(uuids, seg.ServerUUID)
+		}
+	}
+	if _, ok := index.Segment(a.serverUUID); own && !ok {
+		uuids = append(uuids, a.serverUUID)
+	}
+	stored, err := objectstore.ListSegments(ctx, a.store, a.objectStore, a.clusterName)
+	if err != nil {
+		return false, fmt.Errorf("binlog: listing archive segments: %w", err)
+	}
+	for _, uuid := range stored {
+		if _, ok := index.Segment(uuid); !ok && uuid != a.serverUUID {
+			uuids = append(uuids, uuid)
+		}
+	}
+	folded := false
+	for _, uuid := range uuids {
+		n, err := a.catchUpSegment(ctx, index, uuid)
+		if err != nil {
+			return false, err
+		}
+		folded = folded || n > 0
+	}
+	if !folded {
+		return false, nil
+	}
+	return true, a.recomputeCovered(index)
+}
+
+// catchUpSegment folds one segment's unlisted files (see catchUp) and returns
+// how many.
+func (a *Archiver) catchUpSegment(ctx context.Context, index *objectstore.ArchiveIndex, uuid string) (int, error) {
+	bucket := a.objectStore.Bucket
+	var status objectstore.ArchiveStatus
+	found, err := a.store.GetJSONIfExists(ctx, bucket,
+		objectstore.ArchiveStatusKey(a.objectStore, a.clusterName, uuid), &status)
+	if err != nil {
+		return 0, fmt.Errorf("binlog: reading archive status of segment %s: %w", uuid, err)
+	}
+	if !found || status.LastArchivedBinlog == "" {
+		return 0, nil
+	}
+	if status.ClusterName != "" && status.ClusterName != a.clusterName {
+		// Not this cluster's; the destination guard keeps a prefix to one
+		// cluster, so this only skips an object someone else put there.
+		return 0, nil
+	}
+	last, err := ParseSequence(status.LastArchivedBinlog)
+	if err != nil {
+		return 0, nil
+	}
+	manifest := func(seq int64) (objectstore.BinlogMetadata, bool, error) {
+		name := sequenceName(status.LastArchivedBinlog, seq)
+		keys, err := objectstore.BuildBinlogKeys(a.objectStore, a.clusterName, uuid, name)
+		if err != nil {
+			return objectstore.BinlogMetadata{}, false, err
+		}
+		var meta objectstore.BinlogMetadata
+		found, err := a.store.GetJSONIfExists(ctx, bucket, keys.ManifestKey, &meta)
+		if err != nil {
+			return objectstore.BinlogMetadata{}, false, fmt.Errorf("binlog: reading manifest %q: %w", keys.ManifestKey, err)
+		}
+		meta.BinlogName = name
+		return meta, found, nil
+	}
+
+	var missing []objectstore.BinlogMetadata
+	seg, listed := index.Segment(uuid)
+	if listed && len(seg.Binlogs) > 0 {
+		newest, err := ParseSequence(seg.Binlogs[len(seg.Binlogs)-1])
+		if err != nil {
+			return 0, nil
+		}
+		for seq := newest + 1; seq <= last; seq++ {
+			meta, ok, err := manifest(seq)
+			if err != nil {
+				return 0, err
+			}
+			if ok {
+				missing = append(missing, meta)
+			}
+		}
+	} else {
+		for seq := last; seq > 0; seq-- {
+			meta, ok, err := manifest(seq)
+			if err != nil {
+				return 0, err
+			}
+			if !ok {
+				break
+			}
+			missing = append(missing, meta)
+		}
+		slices.Reverse(missing)
+	}
+	if len(missing) == 0 {
+		return 0, nil
+	}
+	if !listed {
+		index.Segments = append(index.Segments, objectstore.ArchiveSegment{
+			ServerUUID:   uuid,
+			InstanceName: status.InstanceName,
+			StartedAt:    a.now(),
+		})
+		seg = &index.Segments[len(index.Segments)-1]
+	}
+	if seg.StartGTIDSet == "" {
+		seg.StartGTIDSet = status.FirstGTID
+	}
+	for _, meta := range missing {
+		if err := a.addToSegment(seg, meta); err != nil {
+			return 0, err
+		}
+	}
+	seg.EndedAt = a.now()
+	return len(missing), nil
+}
+
+// sequenceName returns the binlog basename that has the base name and digit
+// width of template and the given sequence ("binlog.000004", 7 gives
+// "binlog.000007").
+func sequenceName(template string, seq int64) string {
+	dot := strings.LastIndexByte(template, '.')
+	return fmt.Sprintf("%s.%0*d", template[:dot], len(template)-dot-1, seq)
+}
+
 // foldFile adds one archived file and its coverage to the index.
 func (a *Archiver) foldFile(
 	index *objectstore.ArchiveIndex, status objectstore.ArchiveStatus, file objectstore.BinlogMetadata,
 ) error {
-	index.ClusterName = a.clusterName
-	if a.clusterUID != nil {
-		if uid := a.clusterUID(); uid != "" {
-			index.ClusterUID = uid
-		}
-	}
-
 	seg, ok := index.Segment(a.serverUUID)
 	if !ok {
 		index.Segments = append(index.Segments, objectstore.ArchiveSegment{
@@ -795,93 +1164,6 @@ func (a *Archiver) recomputeCovered(index *objectstore.ArchiveIndex) error {
 	return nil
 }
 
-// restoreDropped puts back into the index the files of this instance's segment
-// that the copy just read no longer lists, and reports whether it restored any.
-//
-// An index write is a read-modify-write of one object. On a store without
-// conditional writes that can serve a stale read (OpenStack Swift), a write
-// that starts from an older copy silently drops whatever was added since: the
-// file, its manifest and the segment status all say archived, and the index,
-// the only record recovery and the gap check read, does not. Every index write
-// therefore re-adds what the memo knows and the copy lacks.
-//
-// Retention removes files too, oldest first, deleting the objects before it
-// rewrites the index. A file older than everything the segment still lists is
-// taken as expired; any other missing file is restored only while its manifest
-// is still in the store.
-func (a *Archiver) restoreDropped(ctx context.Context, bucket string, index *objectstore.ArchiveIndex) (bool, error) {
-	seg, ok := index.Segment(a.serverUUID)
-	listed := make(map[string]struct{})
-	oldest, bounded := int64(0), false
-	if ok {
-		for _, name := range seg.Binlogs {
-			listed[name] = struct{}{}
-			if n, err := ParseSequence(name); err == nil && (!bounded || n < oldest) {
-				oldest, bounded = n, true
-			}
-		}
-	}
-	var dropped []string
-	for name := range a.indexed {
-		if _, ok := listed[name]; ok {
-			continue
-		}
-		if n, err := ParseSequence(name); bounded && err == nil && n < oldest {
-			delete(a.indexed, name)
-			continue
-		}
-		dropped = append(dropped, name)
-	}
-	if len(dropped) == 0 {
-		return false, nil
-	}
-	slices.SortFunc(dropped, func(x, y string) int {
-		nx, _ := ParseSequence(x)
-		ny, _ := ParseSequence(y)
-		return cmp.Compare(nx, ny)
-	})
-	restored := false
-	for _, name := range dropped {
-		keys, err := objectstore.BuildBinlogKeys(a.objectStore, a.clusterName, a.serverUUID, name)
-		if err != nil {
-			return false, err
-		}
-		exists, err := a.store.Exists(ctx, bucket, keys.ManifestKey)
-		if err != nil {
-			return false, err
-		}
-		if !exists {
-			delete(a.indexed, name)
-			continue
-		}
-		var meta objectstore.BinlogMetadata
-		if err := a.store.GetJSON(ctx, bucket, keys.ManifestKey, &meta); err != nil {
-			return false, fmt.Errorf("binlog: reading manifest %q: %w", keys.ManifestKey, err)
-		}
-		if !ok {
-			index.Segments = append(index.Segments, objectstore.ArchiveSegment{
-				ServerUUID:   a.serverUUID,
-				InstanceName: a.instanceName,
-				StartedAt:    a.now(),
-				EndedAt:      a.now(),
-			})
-			seg, ok = &index.Segments[len(index.Segments)-1], true
-		}
-		if seg.StartGTIDSet == "" {
-			seg.StartGTIDSet = meta.FirstGTID
-		}
-		meta.BinlogName = name
-		if err := a.addToSegment(seg, meta); err != nil {
-			return false, err
-		}
-		restored = true
-	}
-	if !restored {
-		return false, nil
-	}
-	return true, a.recomputeCovered(index)
-}
-
 // forkPass carries what one archive pass writes the index as: the primary of
 // a generation (whose writes stamp it and may run the fork check), or a
 // draining former primary (neither).
@@ -890,20 +1172,12 @@ type forkPass struct {
 	primary    bool
 	generation int64
 	report     *ForkReport
-	// preloaded is an authority read just before the index, used by the first
-	// write attempt instead of reading it again.
-	preloaded ForkJudge
 }
 
 // load reads the fork-check authority. It runs for every index write, after
-// the index was read, so the authority is never older than the segments it
-// judges.
+// the segments it judges were folded in, so the authority is never older than
+// them.
 func (p *forkPass) load(ctx context.Context) (ForkJudge, error) {
-	if p.preloaded != nil {
-		judge := p.preloaded
-		p.preloaded = nil
-		return judge, nil
-	}
 	if p.source == nil {
 		return nil, nil
 	}
@@ -1018,12 +1292,10 @@ func (a *Archiver) checkForks(
 // CheckForks runs the fork check over the archive index outside an archive
 // pass. The loop calls it on the first writable pass of a process, so a
 // promotion, failback or restart checks the archive without waiting for the
-// next rotation. It writes the index only when a record grew or the index has
-// never been checked. With no index yet there is nothing to check.
-//
-// The authority is taken before the index is read: without one (a MariaDB
-// primary that has no timeline) there is nothing to judge, and reading the
-// index on every pass to find that out would cost a round trip each time.
+// next rotation, and again every flush interval. It writes the index only when
+// a record grew, the index has never been checked, the other segments' status
+// named files it lacked, or the operator asked for a change (see refresh).
+// With no index yet there is nothing to check.
 func (a *Archiver) CheckForks(ctx context.Context) (ForkReport, error) {
 	return a.CheckArchive(ctx, time.Time{})
 }
@@ -1038,55 +1310,43 @@ func (a *Archiver) CheckArchive(ctx context.Context, through time.Time) (ForkRep
 	if !ok {
 		return ForkReport{}, ErrNotCurrentPrimary
 	}
-	pass := &forkPass{source: a.forks, primary: true, generation: generation}
-	judge, err := pass.load(ctx)
-	if err != nil {
-		err = fmt.Errorf("binlog: reading fork check authority: %w", err)
+	if err := a.loadIndex(ctx); err != nil {
 		return ForkReport{Err: err}, err
 	}
-	if judge == nil && through.IsZero() {
+	if !a.indexStored {
 		return ForkReport{}, nil
 	}
-	pass.preloaded = judge
+	pass := &forkPass{source: a.forks, primary: true, generation: generation}
 	var report ForkReport
-	key := objectstore.ArchiveIndexKey(a.objectStore, a.clusterName)
-	err = objectstore.UpdateArchiveIndex(ctx, a.store, a.objectStore.Bucket, key,
-		func(index *objectstore.ArchiveIndex, exists bool) (bool, error) {
-			if !exists {
-				report = ForkReport{}
-				return false, nil
-			}
-			restored, err := a.restoreDropped(ctx, a.objectStore.Bucket, index)
-			if err != nil {
-				return false, err
-			}
-			var changed bool
-			changed, report = a.checkForks(ctx, index, pass)
-			if report.Err != nil {
-				return false, report.Err
-			}
-			if report.Superseded {
-				return restored, nil
-			}
-			stamp := !through.IsZero() && through.After(index.ArchivedThrough)
-			checkDue := report.Checked && (changed || index.ForkCheck == nil || index.Generation < generation)
-			if !checkDue && !stamp && !restored {
-				return false, nil
-			}
-			if stamp {
-				index.ArchivedThrough = through
-				report.ArchivedThrough = through
-			}
-			if !report.Checked {
-				index.Generation = max(index.Generation, generation)
-				index.UpdatedAt = a.now()
-				return true, nil
-			}
-			index.Generation = generation
-			index.ForkCheck = &objectstore.ArchiveForkCheck{CheckedAt: report.CheckedAt, CheckedBy: a.forkIdentity()}
-			index.UpdatedAt = a.now()
+	err := a.writeIndex(ctx, generation, func(index *objectstore.ArchiveIndex) (bool, error) {
+		var changed bool
+		changed, report = a.checkForks(ctx, index, pass)
+		if report.Err != nil {
+			return false, report.Err
+		}
+		if report.Superseded {
+			return false, nil
+		}
+		stamp := !through.IsZero() && through.After(index.ArchivedThrough)
+		checkDue := report.Checked && (changed || index.ForkCheck == nil || index.Generation < generation)
+		if !checkDue && !stamp {
+			return false, nil
+		}
+		if stamp {
+			index.ArchivedThrough = through
+			report.ArchivedThrough = through
+		}
+		if !report.Checked {
+			index.Generation = max(index.Generation, generation)
 			return true, nil
-		})
+		}
+		index.Generation = generation
+		index.ForkCheck = &objectstore.ArchiveForkCheck{CheckedAt: report.CheckedAt, CheckedBy: a.forkIdentity()}
+		return true, nil
+	})
+	if errors.Is(err, ErrSuperseded) {
+		return ForkReport{Superseded: true}, nil
+	}
 	if err != nil {
 		if report.Err == nil {
 			report.Err = err

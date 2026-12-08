@@ -430,6 +430,7 @@ func Run(ctx context.Context, opts RunOptions) error {
 	}
 
 	sup := NewDetachedSupervisor(opts.MysqldPath, args,
+		WithStartArgs(func() []string { return ColdSnapshotStartArgs(opts.DataDir, eng, ver) }),
 		WithDetachedShutdownTimeout(opts.ShutdownTimeout),
 		WithFIFO(fifoLog),
 		WithPIDFile(opts.PIDFile))
@@ -568,6 +569,21 @@ func Run(ctx context.Context, opts RunOptions) error {
 	// crash.
 	fence := NewFenceGate()
 	controller.SetFenceGate(fence)
+	// A volume snapshot holds a global read lock on its own connection as the
+	// control account; the manifest it writes travels inside the snapshot
+	// (design 045). It is set before replication is resumed below: a start
+	// after a cold snapshot held replication, and the capture of its anchor
+	// must run first.
+	if opts.DataDir != "" {
+		controller.SetSnapshotConfig(SnapshotConfig{
+			Engine:       eng,
+			DataDir:      opts.DataDir,
+			Socket:       opts.Socket,
+			User:         opts.Control.User,
+			Password:     opts.Control.Password,
+			PasswordFunc: opts.Control.PasswordFunc,
+		})
+	}
 	switch {
 	case adopting:
 		// Adopting an already-serving mysqld after an in-place upgrade: replication
@@ -596,6 +612,11 @@ func Run(ctx context.Context, opts RunOptions) error {
 			_ = sup.Shutdown(ctx)
 			return err
 		}
+	}
+	if !adopting {
+		// A start after a cold volume snapshot held replication; when its
+		// anchor could not be read above, this keeps trying.
+		go controller.ResumeAfterColdSnapshot(logf.IntoContext(ctx, log))
 	}
 	if opts.Backup != nil {
 		controller.SetBackupConfig(*opts.Backup)
@@ -661,7 +682,7 @@ func Run(ctx context.Context, opts RunOptions) error {
 	if opts.Heartbeat != nil && opts.Heartbeat.Enabled {
 		heartbeatCtx, cancelHeartbeat := context.WithCancel(logf.IntoContext(ctx, log))
 		defer cancelHeartbeat()
-		heartbeatLoop = startHeartbeat(heartbeatCtx, *opts.Heartbeat, db)
+		heartbeatLoop = startHeartbeat(heartbeatCtx, *opts.Heartbeat, db, controller.SnapshotHeld)
 		controller.SetReplicationLagProvider(heartbeatStatusProvider(heartbeatLoop))
 	}
 	if opts.MaxReadyLag > 0 {
@@ -682,6 +703,16 @@ func Run(ctx context.Context, opts RunOptions) error {
 		defer cancelProtection()
 		startStorageProtection(protectionCtx, controller, opts.DataDir,
 			opts.ReadOnlyProtectionThreshold, protectionView)
+	}
+
+	// Semi-sync monitor (design 044): observes the primary's live semi-sync
+	// flag, keeps wait-no-replica ON in "required" mode and runs the opt-in
+	// read-only fence, all from the same Cluster feed.
+	var semiSyncMonitor *SemiSyncMonitor
+	if opts.SemiSyncEnabled {
+		monitorCtx, cancelMonitor := context.WithCancel(logf.IntoContext(ctx, log))
+		defer cancelMonitor()
+		semiSyncMonitor = startSemiSyncMonitor(monitorCtx, controller, protectionView)
 	}
 
 	var cm *webserver.TLSCertManager
@@ -798,6 +829,8 @@ func Run(ctx context.Context, opts RunOptions) error {
 				mysqldExit <- fmt.Errorf("restarting mysqld after unfence: %w", serr)
 				return
 			}
+			// The start after a cold volume snapshot held replication.
+			go controller.ResumeAfterColdSnapshot(logf.IntoContext(ctx, log))
 		}
 	}()
 
@@ -806,9 +839,18 @@ func Run(ctx context.Context, opts RunOptions) error {
 	roleErr := make(chan error, 1)
 	mgrCtx, cancelMgr := context.WithCancel(ctx)
 	defer cancelMgr()
+	// The semi-sync monitor's first pass with the Cluster settings runs here,
+	// before the role reconciler acts, so it can adopt a read-only fence the
+	// server still holds from before a manager restart (design 044).
+	observeSemiSync := func() {
+		if semiSyncMonitor != nil {
+			semiSyncMonitor.Observe(logf.IntoContext(mgrCtx, log))
+		}
+	}
 	onCluster := func(c *mysqlv1alpha1.Cluster) {
 		floor.Observe(c)
 		protectionView.Observe(c)
+		observeSemiSync()
 	}
 	if roleManaged {
 		// Custom monitoring queries come from ConfigMaps and Secrets the
@@ -820,6 +862,7 @@ func Run(ctx context.Context, opts RunOptions) error {
 			onCluster = func(c *mysqlv1alpha1.Cluster) {
 				floor.Observe(c)
 				protectionView.Observe(c)
+				observeSemiSync()
 				querySource.Observe(c)
 			}
 		}

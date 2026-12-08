@@ -21,9 +21,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	mysqlv1alpha1 "github.com/cnmsql/cnmsql/api/v1alpha1"
 	"github.com/cnmsql/cnmsql/pkg/engine"
@@ -342,5 +344,93 @@ func TestSelectMySQLReplayFilesPrunesWhatTheBackupHolds(t *testing.T) {
 	files := got.Files()
 	if read == 0 || read > 3 || len(files) != 1 || files[0].Name != "binlog.000003" {
 		t.Fatalf("read %d manifests, files = %v; want at most 3 and only binlog.000003", read, files)
+	}
+}
+
+// The binlog tools emit a whole row-based statement as one BINLOG statement,
+// so both ends of the replay accept the largest packet the protocol allows.
+func TestReplayRaisesMaxAllowedPacketOnBothEnds(t *testing.T) {
+	const want = "--max-allowed-packet=1073741824"
+	for _, flavor := range []engine.Flavor{engine.FlavorMySQL, engine.FlavorMariaDB} {
+		o := &RestoreOptions{ConfigFile: "/etc/my.cnf", DataDir: "/data", Socket: "/run/s.sock"}
+		if args := o.replayServerArgs(flavor); !slices.Contains(args, want) {
+			t.Errorf("%s: temporary server args %v lack %s", flavor, args, want)
+		}
+	}
+	o := &RestoreOptions{Socket: "/run/s.sock"}
+	if args := o.replayClientArgs(); !slices.Contains(args, want) {
+		t.Errorf("SQL client args %v lack %s", args, want)
+	}
+}
+
+// A SQL client that dies mid-stream must fail the replay: the binlog client
+// may not stay blocked writing into a stream nobody reads.
+func TestReplaySessionFailsWhenTheSQLClientDies(t *testing.T) {
+	binDir, _, _ := writeReplayFakes(t)
+	sqlBin := filepath.Join(binDir, "mariadb")
+	// Reads the prologue, then fails as on a duplicate key.
+	if err := os.WriteFile(sqlBin, []byte("#!/bin/sh\nhead -n 3 > /dev/null\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	decodeBin := filepath.Join(binDir, "mariadb-binlog")
+	// Far more than any pipe buffers.
+	if err := os.WriteFile(decodeBin, []byte("#!/bin/sh\nexec head -c 67108864 /dev/zero\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	o := &RestoreOptions{MysqlPath: sqlBin, MysqlbinlogPath: decodeBin, Socket: "/cnmsql-test-nonexistent.sock"}
+	bt := engine.MustForFlavor(engine.FlavorMariaDB).Backup()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sess, err := o.startReplaySession(ctx, bt)
+	if err != nil {
+		t.Fatalf("startReplaySession: %v", err)
+	}
+	type result struct{ stream, finish error }
+	done := make(chan result, 1)
+	go func() {
+		streamErr := sess.streamChunk(ctx, nil)
+		done <- result{stream: streamErr, finish: sess.finish()}
+	}()
+	select {
+	case r := <-done:
+		if r.stream == nil {
+			t.Error("streamChunk reported no error although the SQL client died mid-stream")
+		}
+		if r.finish == nil || !strings.Contains(r.finish.Error(), "apply: exit status 1") {
+			t.Errorf("finish = %v, want the SQL client's exit status", r.finish)
+		}
+	case <-time.After(20 * time.Second):
+		cancel()
+		t.Fatal("replay hung after the SQL client died")
+	}
+}
+
+// A retried MariaDB replay resumes past what the interrupted attempt applied.
+func TestMariadbResumeSeq(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		anchor    uint64
+		binlogPos string
+		want      uint64
+		wantErr   bool
+	}{
+		{name: "nothing replayed yet", anchor: 100, binlogPos: "", want: 100},
+		{name: "server behind the anchor", anchor: 100, binlogPos: "0-1-90", want: 100},
+		{name: "interrupted attempt applied past the anchor", anchor: 100, binlogPos: "0-1-635", want: 635},
+		{name: "another domain does not count", anchor: 100, binlogPos: "1-1-900", want: 100},
+		{name: "replayed domain among several", anchor: 100, binlogPos: "0-2-400,1-1-900", want: 400},
+		{name: "unparsable position", anchor: 100, binlogPos: "nonsense", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := mariadbResumeSeq(tc.anchor, tc.binlogPos, 0)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
+			}
+			if !tc.wantErr && got != tc.want {
+				t.Fatalf("resume seq = %d, want %d", got, tc.want)
+			}
+		})
 	}
 }

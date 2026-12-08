@@ -86,7 +86,11 @@ func TestRetentionKeepsForkRecords(t *testing.T) {
 	t.Parallel()
 	idx := forkedIndex()
 
-	partial := rewriteIndex(idx, map[string]map[string]struct{}{"old": {"binlog.000001": {}}})
+	partial, err := idx.Clone()
+	if err != nil {
+		t.Fatal(err)
+	}
+	RetentionRequest{Binlogs: map[string][]string{"old": {"binlog.000001"}}}.Apply(partial)
 	if !reflect.DeepEqual(partial.ForkCheck, idx.ForkCheck) {
 		t.Fatalf("partial retention lost forkCheck: %+v", partial.ForkCheck)
 	}
@@ -95,9 +99,11 @@ func TestRetentionKeepsForkRecords(t *testing.T) {
 		t.Fatalf("partial retention lost the fork record: %+v", seg)
 	}
 
-	full := rewriteIndex(idx, map[string]map[string]struct{}{
-		"old": {"binlog.000001": {}, "binlog.000002": {}},
-	})
+	full, err := idx.Clone()
+	if err != nil {
+		t.Fatal(err)
+	}
+	RetentionRequest{Binlogs: map[string][]string{"old": {"binlog.000001", "binlog.000002"}}}.Apply(full)
 	if _, ok := full.Segment("old"); ok {
 		t.Fatal("a segment whose files are all gone must leave the index with its fork record")
 	}

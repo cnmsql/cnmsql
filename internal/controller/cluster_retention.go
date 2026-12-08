@@ -20,10 +20,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	mysqlv1alpha1 "github.com/cnmsql/cnmsql/api/v1alpha1"
@@ -39,16 +43,17 @@ const retentionInterval = time.Hour
 // skipped because nothing at the store proves it is this cluster's.
 const eventRetentionNotOwned = "RetentionNotOwned"
 
-// reconcileRetention expires base backups (and the now-uncoverable binlog
-// segments) and logical backups past spec.backup.retentionPolicy. It is
-// best-effort and throttled: it only runs on an established, archiving cluster,
-// at most once per retentionInterval, and a transient object-store error is
-// returned for a retry without failing the wider reconcile.
+// reconcileRetention expires base backups (object-store and volume-snapshot
+// ones, and the now-uncoverable binlog segments) and logical backups past
+// spec.backup.retentionPolicy. It is best-effort and throttled: it only runs on
+// an established cluster, at most once per retentionInterval, and a transient
+// object-store error is returned for a retry without failing the wider
+// reconcile.
 func (r *ClusterReconciler) reconcileRetention(ctx context.Context, cluster *mysqlv1alpha1.Cluster) error {
 	log := logf.FromContext(ctx)
 
 	backup := cluster.Spec.Backup
-	if backup == nil || backup.RetentionPolicy == "" || backup.ObjectStore == nil {
+	if backup == nil || backup.RetentionPolicy == "" || (backup.ObjectStore == nil && backup.VolumeSnapshot == nil) {
 		return nil
 	}
 	// Only an established cluster owns its archive; a fresh/recovering one must
@@ -65,6 +70,37 @@ func (r *ClusterReconciler) reconcileRetention(ctx context.Context, cluster *mys
 		return nil
 	}
 
+	// Volume-snapshot Backups are base backups too: they expire on the same
+	// window and anchor the binlog horizon (design 045).
+	snapshots, err := r.snapshotRetentionEntries(ctx, cluster)
+	if err != nil {
+		return err
+	}
+	cutoff := time.Now().Add(-window)
+	if backup.ObjectStore == nil {
+		// Snapshots alone: no archive to prune.
+		plan := objectstore.PlanRetentionWithSnapshots(nil, snapshots, cutoff)
+		if err := r.expireSnapshotBackups(ctx, cluster, plan.DeleteSnapshotBackups); err != nil {
+			return err
+		}
+		if len(plan.DeleteSnapshotBackups) > 0 {
+			log.Info("Applied backup retention", "deletedSnapshotBackups", len(plan.DeleteSnapshotBackups))
+			r.Recorder.Event(cluster, corev1.EventTypeNormal, "BackupRetention", fmt.Sprintf(
+				"Retention (%s) removed %d volume snapshot backup(s)", backup.RetentionPolicy, len(plan.DeleteSnapshotBackups)))
+		}
+		return r.stampRetentionRun(ctx, cluster)
+	}
+	return r.reconcileObjectStoreRetention(ctx, cluster, snapshots, cutoff)
+}
+
+// reconcileObjectStoreRetention is the pass over a cluster with an object
+// store: base backups, the binlog archive and logical backups, planned
+// together with the volume snapshots.
+func (r *ClusterReconciler) reconcileObjectStoreRetention(
+	ctx context.Context, cluster *mysqlv1alpha1.Cluster, snapshots []objectstore.SnapshotEntry, cutoff time.Time,
+) error {
+	log := logf.FromContext(ctx)
+	backup := cluster.Spec.Backup
 	store := backup.ObjectStore
 	cfg, err := r.objectStoreConfig(ctx, cluster.Namespace, store)
 	if reason := retentionCredentialsRefused(err); reason != "" {
@@ -73,25 +109,25 @@ func (r *ClusterReconciler) reconcileRetention(ctx context.Context, cluster *mys
 	if err != nil {
 		return err
 	}
-	client, err := objectstore.NewClient(cfg)
+	storeClient, err := objectstore.NewClient(cfg)
 	if err != nil {
 		return err
 	}
 
-	backups, err := objectstore.ListBaseBackups(ctx, client, *store, cluster.Name)
+	backups, err := objectstore.ListBaseBackups(ctx, storeClient, *store, cluster.Name)
 	if err != nil {
 		return err
 	}
 	// Logical backups expire on their own (below), but are listed up front:
 	// their manifests help prove the store is this cluster's.
-	logical, err := objectstore.ListLogicalBackups(ctx, client, *store, cluster.Name)
+	logical, err := objectstore.ListLogicalBackups(ctx, storeClient, *store, cluster.Name)
 	if err != nil {
 		return err
 	}
 	// The archive may live in its own store; base and logical backups stay in
 	// the backup store.
 	binlogStore := cluster.BinlogObjectStore()
-	binlogClient := client
+	binlogClient := storeClient
 	if !store.SameLocation(binlogStore) {
 		binlogClient, err = r.objectStoreClient(ctx, cluster.Namespace, binlogStore)
 		if reason := retentionCredentialsRefused(err); reason != "" {
@@ -123,9 +159,18 @@ func (r *ClusterReconciler) reconcileRetention(ctx context.Context, cluster *mys
 			"archivedBinlogs", len(binlogKeys))
 	}
 
-	cutoff := time.Now().Add(-window)
-	plan, err := planRetention(ctx, binlogClient, *binlogStore, backups, archived, index, cutoff)
+	mariadb := cluster.ResolvedFlavor() == mysqlv1alpha1.FlavorMariaDB
+	plan, err := planRetention(ctx, binlogClient, *binlogStore, backups, snapshots, archived, index, cutoff, mariadb)
 	if err != nil {
+		return err
+	}
+	requestKey := objectstore.RetentionRequestKey(*binlogStore, cluster.Name)
+	var previous objectstore.RetentionRequest
+	if _, err := binlogClient.GetJSONIfExists(ctx, binlogStore.Bucket, requestKey, &previous); err != nil {
+		return err
+	}
+	if err := plan.CarryRequest(ctx, previous, archived, index,
+		objectstore.LookupBinlogManifests(binlogClient, binlogStore.Bucket)); err != nil {
 		return err
 	}
 
@@ -133,24 +178,32 @@ func (r *ClusterReconciler) reconcileRetention(ctx context.Context, cluster *mys
 	// before the logical pass below: a failure on the logical side must not
 	// keep expired recovery points alive.
 	if !plan.Empty() {
-		if err := objectstore.ApplyBackupExpiry(ctx, client, *store, plan); err != nil {
+		if err := objectstore.ApplyBackupExpiry(ctx, storeClient, *store, plan); err != nil {
 			return err
 		}
-		if err := objectstore.ApplyBinlogExpiry(ctx, binlogClient, *binlogStore, cluster.Name, plan); err != nil {
+		if err := objectstore.ApplyBinlogExpiry(ctx, binlogClient, *binlogStore, plan); err != nil {
+			return err
+		}
+		// Snapshots expire after the archive: the horizon never depends on an
+		// expired one, so a failure here only delays their deletion.
+		if err := r.expireSnapshotBackups(ctx, cluster, plan.DeleteSnapshotBackups); err != nil {
 			return err
 		}
 		msg := fmt.Sprintf(
-			"Retention (%s) removed %d base backup(s) and %d archived binlog(s); horizon %s",
-			backup.RetentionPolicy, len(plan.DeleteBackupPrefixes),
+			"Retention (%s) removed %d base backup(s), %d volume snapshot backup(s) and %d archived binlog(s); horizon %s",
+			backup.RetentionPolicy, len(plan.DeleteBackupPrefixes), len(plan.DeleteSnapshotBackups),
 			len(plan.DeleteBinlogKeys)/2, plan.Horizon.UTC().Format(time.RFC3339))
 		log.Info("Applied backup retention", "deletedBackups", len(plan.DeleteBackupPrefixes),
-			"deletedBinlogs", len(plan.DeleteBinlogKeys)/2)
+			"deletedSnapshotBackups", len(plan.DeleteSnapshotBackups), "deletedBinlogs", len(plan.DeleteBinlogKeys)/2)
 		r.Recorder.Event(cluster, corev1.EventTypeNormal, "BackupRetention", msg)
 	}
 
-	// An index write that started from a copy older than a retention pass
-	// brings back the entries that pass removed; their files stay deleted.
-	if err := dropDanglingIndexEntries(ctx, binlogClient, *binlogStore, cluster.Name, binlogKeys, index); err != nil {
+	// The primary's archiver is the index's only writer (design 047): ask it
+	// to drop the expired files the index still lists, and the entries whose
+	// files are gone. A later pass deletes the expired files once the index no
+	// longer lists them.
+	if err := requestIndexDrops(ctx, binlogClient, *binlogStore, cluster.Name, binlogKeys, index,
+		previous, &plan.Request); err != nil {
 		return err
 	}
 
@@ -158,7 +211,7 @@ func (r *ClusterReconciler) reconcileRetention(ctx context.Context, cluster *mys
 	// anchor recovery, so they neither move the horizon nor keep binlogs.
 	expiredDumps := objectstore.PlanLogicalRetention(logical, cutoff)
 	for _, prefix := range expiredDumps {
-		if err := client.RemovePrefix(ctx, store.Bucket, prefix); err != nil {
+		if err := storeClient.RemovePrefix(ctx, store.Bucket, prefix); err != nil {
 			return err
 		}
 	}
@@ -169,10 +222,83 @@ func (r *ClusterReconciler) reconcileRetention(ctx context.Context, cluster *mys
 	}
 
 	// Stamp the run time even on a no-op pass so the throttle holds.
+	return r.stampRetentionRun(ctx, cluster)
+}
+
+// stampRetentionRun records the pass's run time for the throttle.
+func (r *ClusterReconciler) stampRetentionRun(ctx context.Context, cluster *mysqlv1alpha1.Cluster) error {
 	return r.updateStatus(ctx, cluster, func(s *mysqlv1alpha1.ClusterStatus) {
 		now := metav1.Now()
 		s.LastRetentionRunTime = &now
 	})
+}
+
+// snapshotRetentionEntries lists the cluster's completed volume-snapshot
+// Backups that retention plans over.
+func (r *ClusterReconciler) snapshotRetentionEntries(
+	ctx context.Context, cluster *mysqlv1alpha1.Cluster,
+) ([]objectstore.SnapshotEntry, error) {
+	var backups mysqlv1alpha1.BackupList
+	if err := r.List(ctx, &backups, client.InNamespace(cluster.Namespace)); err != nil {
+		return nil, err
+	}
+	var entries []objectstore.SnapshotEntry
+	for i := range backups.Items {
+		b := &backups.Items[i]
+		if b.Spec.Cluster.Name != cluster.Name || !b.IsVolumeSnapshot() || !b.DeletionTimestamp.IsZero() ||
+			b.Status.Phase != mysqlv1alpha1.BackupPhaseCompleted || b.Status.StartedAt == nil || b.Status.StoppedAt == nil {
+			continue
+		}
+		entries = append(entries, objectstore.SnapshotEntry{
+			BackupName:  b.Name,
+			StartedAt:   b.Status.StartedAt.Time,
+			CompletedAt: b.Status.StoppedAt.Time,
+			AnchorGTID:  b.Status.EndGTID,
+		})
+	}
+	return entries, nil
+}
+
+// expireSnapshotBackups deletes expired volume-snapshot Backups with their
+// VolumeSnapshots, whatever their reclaimPolicy, as retention deletes an
+// expired object-store archive.
+func (r *ClusterReconciler) expireSnapshotBackups(ctx context.Context, cluster *mysqlv1alpha1.Cluster, names []string) error {
+	for _, name := range names {
+		if err := r.deleteSnapshotBackup(ctx, cluster.Namespace, name); err != nil {
+			return err
+		}
+		logf.FromContext(ctx).Info("Expired volume snapshot Backup", "backup", name)
+	}
+	return nil
+}
+
+// deleteSnapshotBackup deletes a volume-snapshot Backup with its
+// VolumeSnapshots. The Backup is marked and given the cleanup finalizer first,
+// so the Backup controller deletes its VolumeSnapshots before the Backup goes,
+// whatever its reclaimPolicy.
+func (r *ClusterReconciler) deleteSnapshotBackup(ctx context.Context, namespace, name string) error {
+	b := &mysqlv1alpha1.Backup{}
+	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, b); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	// A Backup already being deleted takes no new finalizer: it goes with
+	// whatever cleanup it was deleted with.
+	if !b.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	if b.Annotations[mysqlv1alpha1.BackupDeleteVolumeSnapshotsAnnotation] != "true" ||
+		!controllerutil.ContainsFinalizer(b, backupFinalizer) {
+		patch := client.MergeFrom(b.DeepCopy())
+		if b.Annotations == nil {
+			b.Annotations = map[string]string{}
+		}
+		b.Annotations[mysqlv1alpha1.BackupDeleteVolumeSnapshotsAnnotation] = "true"
+		controllerutil.AddFinalizer(b, backupFinalizer)
+		if err := r.Patch(ctx, b, patch); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+	}
+	return client.IgnoreNotFound(r.Delete(ctx, b))
 }
 
 // listArchive lists the archived files and reads the archive index, nil when
@@ -180,20 +306,19 @@ func (r *ClusterReconciler) reconcileRetention(ctx context.Context, cluster *mys
 // few manifests a pass needs are read later (planRetention), only once a base
 // backup expired and there may be binlogs to expire.
 func listArchive(
-	ctx context.Context, client *objectstore.Client, store mysqlv1alpha1.S3ObjectStore, clusterName string,
+	ctx context.Context, storeClient *objectstore.Client, store mysqlv1alpha1.S3ObjectStore, clusterName string,
 ) ([]objectstore.ArchivedBinlog, *objectstore.ArchiveIndex, error) {
-	keys, err := objectstore.ListArchivedBinlogs(ctx, client, store, clusterName)
+	keys, err := objectstore.ListArchivedBinlogs(ctx, storeClient, store, clusterName)
 	if err != nil {
 		return nil, nil, err
 	}
-	indexKey := objectstore.ArchiveIndexKey(store, clusterName)
-	exists, err := client.Exists(ctx, store.Bucket, indexKey)
-	if err != nil || !exists {
-		return keys, nil, err
-	}
 	index := &objectstore.ArchiveIndex{}
-	if err := client.GetJSON(ctx, store.Bucket, indexKey, index); err != nil {
+	exists, err := storeClient.GetJSONIfExists(ctx, store.Bucket, objectstore.ArchiveIndexKey(store, clusterName), index)
+	if err != nil {
 		return nil, nil, err
+	}
+	if !exists {
+		return keys, nil, nil
 	}
 	return keys, index, nil
 }
@@ -202,18 +327,23 @@ func listArchive(
 // backup, so manifests are only read once a backup did expire and there is an
 // index to reflect the deletions in; most passes expire nothing and read
 // none. A pass that does reads a dozen per server, not one per file (see
-// objectstore.ExpiredBinlogs).
+// objectstore.ExpiredBinlogs). A file behind the horizon is kept while a
+// retained base backup's anchor lacks its transactions: one taken on a
+// lagging replica anchors before it started.
 func planRetention(
-	ctx context.Context, client *objectstore.Client, store mysqlv1alpha1.S3ObjectStore,
-	backups []objectstore.BackupEntry, archived []objectstore.ArchivedBinlog, index *objectstore.ArchiveIndex,
-	cutoff time.Time,
+	ctx context.Context, storeClient *objectstore.Client, store mysqlv1alpha1.S3ObjectStore,
+	backups []objectstore.BackupEntry, snapshots []objectstore.SnapshotEntry,
+	archived []objectstore.ArchivedBinlog, index *objectstore.ArchiveIndex, cutoff time.Time, mariadb bool,
 ) (objectstore.RetentionPlan, error) {
-	plan := objectstore.PlanRetention(backups, cutoff)
-	if len(plan.DeleteBackupPrefixes) == 0 || index == nil {
+	plan := objectstore.PlanRetentionWithSnapshots(backups, snapshots, cutoff)
+	// Set before anything returns: CarryRequest holds carried files to the
+	// anchors too.
+	plan.Covers = objectstore.NewAnchorCovers(mariadb, index)
+	if plan.Horizon.IsZero() || index == nil {
 		return plan, nil
 	}
 	expired, err := objectstore.ExpiredBinlogs(
-		ctx, objectstore.ReadBinlogManifests(client, store.Bucket), archived, plan.Horizon)
+		ctx, objectstore.ReadBinlogManifests(storeClient, store.Bucket), archived, plan.Horizon, plan.AnchorsHold)
 	if err != nil {
 		return objectstore.RetentionPlan{}, err
 	}
@@ -295,22 +425,75 @@ func retentionOwnership(
 	return ""
 }
 
-// dropDanglingIndexEntries removes the archive index entries whose binlogs
-// are gone (see objectstore.DropDanglingIndexEntries). Without an index there
-// is nothing to drop.
-func dropDanglingIndexEntries(
-	ctx context.Context, client *objectstore.Client, store mysqlv1alpha1.S3ObjectStore, clusterName string,
+// requestIndexDrops completes the retention request with the index entries
+// whose files are gone (see objectstore.RequestDanglingIndexEntries) and
+// writes it for the archiver to apply. The request is rebuilt on every pass
+// from the expired files, the previous request and the index, so writing it
+// also withdraws what the archiver already applied. Without an index there is
+// nothing to drop.
+func requestIndexDrops(
+	ctx context.Context, storeClient *objectstore.Client, store mysqlv1alpha1.S3ObjectStore, clusterName string,
 	keys []objectstore.BinlogKeys, index *objectstore.ArchiveIndex,
+	previous objectstore.RetentionRequest, request *objectstore.RetentionRequest,
 ) error {
 	if index == nil {
 		return nil
 	}
-	dropped, err := objectstore.DropDanglingIndexEntries(ctx, client, store, clusterName, keys)
+	dangling, err := objectstore.RequestDanglingIndexEntries(ctx, storeClient, store, clusterName, keys, index, request)
 	if err != nil {
 		return err
 	}
-	if dropped > 0 {
-		logf.FromContext(ctx).Info("Dropped archive index entries whose binlogs are gone", "entries", dropped)
+	for _, names := range request.Binlogs {
+		slices.Sort(names)
+	}
+	for _, names := range request.Dangling {
+		slices.Sort(names)
+	}
+	// Writing an unchanged request each hour would cost a PUT for nothing.
+	if !sameRequest(previous, *request) {
+		request.RequestedAt = time.Now().UTC()
+		err := storeClient.PutJSON(ctx, store.Bucket, objectstore.RetentionRequestKey(store, clusterName), request)
+		if err != nil {
+			return err
+		}
+	}
+	if !request.Empty() {
+		logf.FromContext(ctx).Info("Asked the archiver to drop archive index entries",
+			"entries", requestedEntries(*request), "dangling", dangling)
 	}
 	return nil
+}
+
+// sameRequest reports whether two retention requests name the same files.
+func sameRequest(a, b objectstore.RetentionRequest) bool {
+	return sameFiles(a.Binlogs, b.Binlogs) && sameFiles(a.Dangling, b.Dangling)
+}
+
+// sameFiles reports whether two per-segment file lists name the same files.
+func sameFiles(a, b map[string][]string) bool {
+	count := func(m map[string][]string) int {
+		n := 0
+		for _, names := range m {
+			n += len(names)
+		}
+		return n
+	}
+	if count(a) != count(b) {
+		return false
+	}
+	for uuid, names := range a {
+		if !slices.Equal(names, b[uuid]) {
+			return false
+		}
+	}
+	return true
+}
+
+// requestedEntries counts the files a retention request names.
+func requestedEntries(request objectstore.RetentionRequest) int {
+	n := 0
+	for _, names := range request.Binlogs {
+		n += len(names)
+	}
+	return n
 }

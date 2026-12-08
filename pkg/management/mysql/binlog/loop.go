@@ -268,7 +268,7 @@ func (l *Loop) tick(ctx context.Context, lastFlush *time.Time, lastFlushSize *in
 		l.flushedAt, l.flushedActive, l.stampedThrough = time.Time{}, "", time.Time{}
 		// Reset the flush schedule so a freshly-promoted primary flushes promptly.
 		*lastFlush = time.Time{}
-		l.archiver.ForgetCoverage()
+		l.archiver.ForgetIndex()
 		if l.mariadb {
 			l.drain(ctx)
 		}
@@ -287,11 +287,18 @@ func (l *Loop) tick(ctx context.Context, lastFlush *time.Time, lastFlushSize *in
 	// archivable. Avoid churning empty files on an idle cluster. The first pass
 	// does not know what the active log already holds (a primary that started
 	// with transactions in it), so it rotates once after the interval.
+	//
+	// The recorded size is that of the file the last forced rotation opened, so
+	// it only says something about that file. Once the server has rotated on
+	// its own (max_binlog_size, or a transaction larger than it), the active
+	// log is another file and is rotated out whatever its size: compared with
+	// the size of a file a large transaction filled, it would never be.
 	active := activeLog(logs)
 	if lastFlush.IsZero() {
 		*lastFlush = time.Now()
 		*lastFlushSize = -1
-	} else if time.Since(*lastFlush) >= l.flushInterval && active.SizeBytes > *lastFlushSize {
+	} else if time.Since(*lastFlush) >= l.flushInterval &&
+		(active.Name != l.flushedActive || active.SizeBytes > *lastFlushSize) {
 		flushedAt := time.Now()
 		if err := l.reader.FlushLogs(ctx); err != nil {
 			l.fail("flushing binary logs", err)
@@ -314,6 +321,11 @@ func (l *Loop) tick(ctx context.Context, lastFlush *time.Time, lastFlushSize *in
 		// Just promoted: the Cluster view catches up within a reconcile, and
 		// until then the index writes could not be fenced.
 		l.logger.V(1).Info("Waiting for status.currentPrimary to name this instance before archiving")
+		return
+	}
+	if errors.Is(err, ErrSuperseded) {
+		// Demoted while finishing a pass: the newer primary writes the index.
+		l.logger.Info("Archive index was written by a newer primary; leaving it to that primary")
 		return
 	}
 	if err != nil {

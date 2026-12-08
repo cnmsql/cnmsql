@@ -143,6 +143,11 @@ const (
 	eventStorageReadOnly         = "StorageReadOnly"
 	eventStorageReadOnlyReleased = "StorageReadOnlyReleased"
 
+	eventSemiSyncDegraded         = "SemiSyncDegraded"
+	eventSemiSyncRestored         = "SemiSyncRestored"
+	eventSemiSyncReadOnly         = "SemiSyncReadOnly"
+	eventSemiSyncReadOnlyReleased = "SemiSyncReadOnlyReleased"
+
 	// storagePressurePercent is the data-volume usage (percent of capacity) at or
 	// above which an instance is considered under storage pressure. It is a fixed
 	// default for now; promote to a storage.* field if clusters need to tune it.
@@ -261,10 +266,10 @@ type ClusterReconciler struct {
 	// APIReader bypasses the controller-runtime cache for narrow reads that
 	// should not start informers, such as checking namespace deletion state.
 	APIReader client.Reader
-	// updateArchiveIndex, when set, replaces the object-store write of the
-	// archive index; tests use it.
-	updateArchiveIndex func(context.Context, *mysqlv1alpha1.Cluster,
-		func(*objectstore.ArchiveIndex, bool) (bool, error)) error
+	// updateDisownedRecord, when set, replaces the object-store update of the
+	// archive's dead-branch record; tests use it.
+	updateDisownedRecord func(context.Context, *mysqlv1alpha1.Cluster,
+		func(*objectstore.ArchiveDisowned) (bool, error)) error
 	// OperatorImageName is the image name the operator controller runs as. It is
 	// injected into instance pods as the bootstrap-controller init container so the
 	// operator and instance manager binaries are always the same version.
@@ -308,7 +313,7 @@ type ClusterReconciler struct {
 // +kubebuilder:rbac:groups=mysql.cnmsql.co,resources=clusters/finalizers,verbs=update
 // +kubebuilder:rbac:groups=mysql.cnmsql.co,resources=imagecatalogs,verbs=get;list;watch
 // +kubebuilder:rbac:groups=mysql.cnmsql.co,resources=clusterimagecatalogs,verbs=get;list;watch
-// +kubebuilder:rbac:groups=mysql.cnmsql.co,resources=backups,verbs=get;list;watch;create
+// +kubebuilder:rbac:groups=mysql.cnmsql.co,resources=backups,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups=mysql.cnmsql.co,resources=backups/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=configmaps;pods;pods/status;persistentvolumeclaims;secrets;services;serviceaccounts,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get
@@ -353,6 +358,7 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 
 	r.warnDeprecatedParameters(cluster)
+	r.warnIgnoredSemiSyncParameters(cluster)
 
 	plan, stop, err := r.resolvePlan(ctx, cluster)
 	if stop != nil {
@@ -454,10 +460,7 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if failoverHandled {
 		return failoverResult, nil
 	}
-	// Before rolling a MySQL major-version upgrade, hold until a pre-upgrade
-	// backup has completed (the data-dictionary upgrade is irreversible). No-op
-	// unless a major upgrade is pending and backupBeforeUpgrade is enabled.
-	if result, err, handled := r.reconcileUpgradeBackupGate(ctx, cluster, plan, observed); handled {
+	if result, err, handled := r.preProvisioningSteps(ctx, cluster, plan, observed); handled {
 		return result, err
 	}
 	provisioned, err := r.reconcileInstances(ctx, cluster, plan, observed)
@@ -509,6 +512,25 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	// Keep re-polling the instance managers so status (GTID, roles, readiness)
 	// stays fresh even when no Kubernetes event triggers a reconcile.
 	return ctrl.Result{RequeueAfter: readyResync}, nil
+}
+
+// preProvisioningSteps runs the checks and adjustments that must complete
+// before instances are reconciled: the pre-upgrade backup gate (a MySQL
+// major-version upgrade must not roll before its pre-upgrade backup finished)
+// and the runtime parameter pass, which must precede any roll decision so a
+// runtime-applied parameter change never moves the pod template hash
+// (design/043). handled reports a result to return early.
+func (r *ClusterReconciler) preProvisioningSteps(ctx context.Context, cluster *mysqlv1alpha1.Cluster, plan clusterPlan, observed observedCluster) (ctrl.Result, error, bool) {
+	// Before rolling a MySQL major-version upgrade, hold until a pre-upgrade
+	// backup has completed (the data-dictionary upgrade is irreversible). No-op
+	// unless a major upgrade is pending and backupBeforeUpgrade is enabled.
+	if result, err, handled := r.reconcileUpgradeBackupGate(ctx, cluster, plan, observed); handled {
+		return result, err, true
+	}
+	if err := r.reconcileParameters(ctx, cluster); err != nil {
+		return ctrl.Result{}, err, true
+	}
+	return ctrl.Result{}, nil, false
 }
 
 // resolvePlan builds the cluster plan and records what it concluded about the
@@ -744,9 +766,7 @@ func (r *ClusterReconciler) reconcileSteadyState(ctx context.Context, cluster *m
 	if err := r.reconcileRetention(ctx, cluster); err != nil {
 		log.Info("Backup retention pass failed, will retry", "error", err.Error())
 	}
-	if err := r.reconcileReload(ctx, cluster); err != nil {
-		log.Info("Configuration reload pass failed, will retry", "error", err.Error())
-	}
+	r.reconcileReload(ctx, cluster)
 }
 
 func (r *ClusterReconciler) instanceControlClient() InstanceControlClient {

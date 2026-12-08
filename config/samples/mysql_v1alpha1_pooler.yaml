@@ -1,0 +1,10 @@
+apiVersion: mysql.cnmsql.co/v1alpha1
+kind: Pooler
+metadata:
+  name: pooler-sample
+spec:
+  cluster:
+    name: cluster-sample
+  instances: 2
+  readWriteSplit:
+    enabled: true

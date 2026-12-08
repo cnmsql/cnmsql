@@ -623,3 +623,34 @@ func TestMonitoringAccountHandlerStatusCodes(t *testing.T) {
 		}
 	}
 }
+
+type poolerController struct {
+	*fakeController
+	resp *user.PoolerUsersResponse
+}
+
+func (p *poolerController) ListPoolerUsers(context.Context) (*user.PoolerUsersResponse, error) {
+	return p.resp, nil
+}
+
+func TestPoolerUsersRouteOnlyWhenImplemented(t *testing.T) {
+	rec := do(t, Handler(&fakeController{}), http.MethodGet, "/pooler/users")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("without PoolerUserLister = %d, want 404", rec.Code)
+	}
+
+	pc := &poolerController{fakeController: &fakeController{}, resp: &user.PoolerUsersResponse{
+		Users: []user.PoolerUser{{Name: "app", Plugin: "caching_sha2_password", AuthenticationStringHex: "AB"}},
+	}}
+	rec = do(t, Handler(pc), http.MethodGet, "/pooler/users")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("with PoolerUserLister = %d, want 200", rec.Code)
+	}
+	var got user.PoolerUsersResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Users) != 1 || got.Users[0].AuthenticationStringHex != "AB" {
+		t.Errorf("body = %+v", got)
+	}
+}

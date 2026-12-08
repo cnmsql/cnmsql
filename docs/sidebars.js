@@ -70,6 +70,11 @@ const sidebars = {
     },
     {
       type: 'doc',
+      id: 'pooler',
+      label: 'Pooler (ProxySQL)',
+    },
+    {
+      type: 'doc',
       id: 'deployment-modes',
       label: 'Deployment Modes',
     },
@@ -100,6 +105,11 @@ const sidebars = {
     },
     {
       type: 'doc',
+      id: 'volume-snapshots',
+      label: 'Volume Snapshot Backups',
+    },
+    {
+      type: 'doc',
       id: 'scheduled-backups',
       label: 'Scheduled Backups',
     },
@@ -112,6 +122,11 @@ const sidebars = {
       type: 'doc',
       id: 'pitr-internals',
       label: 'Binlog and PITR Internals',
+    },
+    {
+      type: 'doc',
+      id: 'pooler-internals',
+      label: 'Pooler Internals',
     },
     {
       type: 'doc',

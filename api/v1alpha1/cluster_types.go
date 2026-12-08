@@ -439,6 +439,28 @@ type SemiSyncConfiguration struct {
 	// +kubebuilder:default:=preferred
 	// +optional
 	DataDurability string `json:"dataDurability,omitempty"`
+
+	// DegradedAfterSeconds is how long the primary's live semi-sync flag
+	// (Rpl_semi_sync_source_status / Rpl_semi_sync_master_status) must stay OFF,
+	// meaning the primary fell back to asynchronous replication, before the
+	// Cluster reports the SemiSyncDegraded condition. The flag flips on the first
+	// acknowledgement wait that times out, so the delay keeps a short gap from
+	// being reported as an incident. 0 reports it immediately. Defaults to 10.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	DegradedAfterSeconds *int32 `json:"degradedAfterSeconds,omitempty"`
+
+	// ReadOnlyAfterDegradedSeconds, when set, makes the instance manager put the
+	// primary into read-only mode once its live semi-sync flag has been OFF for
+	// this many seconds, so writes stall instead of continuing unprotected.
+	// Even with dataDurability "required", the server falls back to
+	// asynchronous replication after timeoutMillis; this setting is what stops
+	// writes in that case. Writes resume once the flag is back ON or enough
+	// semi-sync replicas have reconnected. Only valid with dataDurability
+	// "required".
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	ReadOnlyAfterDegradedSeconds *int32 `json:"readOnlyAfterDegradedSeconds,omitempty"`
 }
 
 // ReplicationMode selects the cluster replication topology.
@@ -908,16 +930,21 @@ type BackupConfiguration struct {
 	ObjectStore *S3ObjectStore `json:"objectStore,omitempty"`
 
 	// RetentionPolicy is a duration string (e.g. "30d", "8w") describing how
-	// long to keep backups.
+	// long to keep backups. It expires object-store base backups, the archived
+	// binary logs no retained backup needs, logical backups, and volumeSnapshot
+	// Backups with their VolumeSnapshots. The newest object-store backup and
+	// the newest volumeSnapshot Backup are always kept. It requires objectStore
+	// or volumeSnapshot.
 	// +optional
 	// +kubebuilder:validation:Pattern=`^[1-9][0-9]*[dwm]$`
 	RetentionPolicy string `json:"retentionPolicy,omitempty"`
 
-	// ReclaimPolicy controls what happens to the cluster's entire object-store
-	// archive (every base backup, the archived binlogs, and the archive index)
-	// when the Cluster is deleted. With "Delete" the operator adds a cleanup
-	// finalizer and wipes the archive on teardown; with "Retain" (the default)
-	// the archive is kept so a deleted Cluster can still be recovered.
+	// ReclaimPolicy controls what happens to the cluster's backups when the
+	// Cluster is deleted: its entire object-store archive (every base backup,
+	// the archived binlogs, and the archive index) and its volumeSnapshot
+	// Backups with their VolumeSnapshots. With "Delete" the operator adds a
+	// cleanup finalizer and removes them on teardown; with "Retain" (the
+	// default) they are kept so a deleted Cluster can still be recovered.
 	// +kubebuilder:validation:Enum=Retain;Delete
 	// +kubebuilder:default:=Retain
 	// +optional
@@ -953,6 +980,12 @@ type BackupConfiguration struct {
 	// default.
 	// +optional
 	ContinuousArchiving *ContinuousArchivingConfiguration `json:"continuousArchiving,omitempty"`
+
+	// VolumeSnapshot configures Backups taken with method volumeSnapshot. It is
+	// required for that method: a snapshot Backup on a cluster without it fails
+	// with ClusterHasNoVolumeSnapshotSection.
+	// +optional
+	VolumeSnapshot *VolumeSnapshotConfiguration `json:"volumeSnapshot,omitempty"`
 }
 
 // ContinuousArchivingConfiguration configures continuous binary-log (binlog)

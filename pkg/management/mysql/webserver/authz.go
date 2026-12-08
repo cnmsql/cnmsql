@@ -25,6 +25,15 @@ import (
 // presenting it may use the full control API.
 const OperatorCommonName = "cnmsql-operator"
 
+// PoolerCommonName is the subject common name of a pooler's client
+// certificate (the <pooler>-client Secret). It may call poolerRoutes only.
+const PoolerCommonName = "cnmsql-pooler"
+
+// poolerRoutes are the only routes a pooler certificate may call.
+var poolerRoutes = map[string]struct{}{
+	http.MethodGet + " /pooler/users": {},
+}
+
 // peerRoutes are the only routes a verified client other than the operator may
 // call. Instance certificates carry the client-auth usage under the same CA so
 // a joining replica can stream a base backup from the primary; nothing else on
@@ -47,6 +56,14 @@ func AuthorizeClients(next http.Handler) http.Handler {
 		}
 		if r.TLS.VerifiedChains[0][0].Subject.CommonName == OperatorCommonName {
 			next.ServeHTTP(w, r)
+			return
+		}
+		if r.TLS.VerifiedChains[0][0].Subject.CommonName == PoolerCommonName {
+			if _, ok := poolerRoutes[r.Method+" "+r.URL.Path]; ok {
+				next.ServeHTTP(w, r)
+				return
+			}
+			http.Error(w, "client certificate is not allowed to call this route", http.StatusForbidden)
 			return
 		}
 		if _, ok := peerRoutes[r.Method+" "+r.URL.Path]; ok {

@@ -27,6 +27,14 @@ A [logical backup](logical-backups.md) uses the same directory, with
 `dump.sql.zst` and `logical.json` inside it. Everything below applies to it the
 same way.
 
+A [volume snapshot backup](volume-snapshots.md) has nothing in the object
+store: `reclaimPolicy: Delete` deletes its VolumeSnapshots instead, and
+`snapshotOwnerReference` can hand them to the Backup or the Cluster for
+garbage collection. Retention GC expires snapshot Backups too (see
+[Retention GC](#retention-gc)) and cluster reclaim deletes them (see
+[Reclaiming a Cluster's whole archive on teardown](#reclaiming-a-clusters-whole-archive-on-teardown)).
+See [Ownership and deletion](volume-snapshots.md#ownership-and-deletion).
+
 The Kubernetes Job is owned by the Backup, so Kubernetes garbage collection may
 remove the Job. Object-store artifacts are not owned by Kubernetes and are not
 removed unless you opt the Backup into remote cleanup with `reclaimPolicy: Delete`,
@@ -144,6 +152,13 @@ the cluster's prefix is wiped in both stores. As with the Backup path, a cleanup
 `CleanupFailed` event; if the object store is permanently unreachable, an operator
 can remove the finalizer by hand to force teardown.
 
+The same finalizer reclaims [volume snapshot backups](volume-snapshots.md). On
+Cluster deletion the operator deletes every snapshot Backup of the cluster with
+its VolumeSnapshots, whatever the Backup's own `reclaimPolicy`, before it
+handles the archive. A cluster that only takes snapshots (`volumeSnapshot`
+without `objectStore`) can set `reclaimPolicy: Delete` too; it has no archive,
+so its deletion does not wait for its Pods.
+
 This is destructive and defaults to `Retain`, so deleting a Cluster leaves its
 archive intact unless you opt in. If the credential Secret is deleted before the
 finalizer runs (for example a fast namespace teardown), cleanup cannot
@@ -165,14 +180,16 @@ spec:
       # ...
 ```
 
-A `retentionPolicy` requires an object store; setting one without
-`spec.backup.objectStore` is rejected by validation.
+A `retentionPolicy` requires an object store or
+[volume snapshots](volume-snapshots.md); setting one with neither
+`spec.backup.objectStore` nor `spec.backup.volumeSnapshot` is rejected by
+validation.
 
 ### What gets deleted
 
 The operator runs a throttled retention pass (at most once per hour, tracked in
-`status.lastRetentionRunTime`) on clusters that have a policy, an object store,
-and an established primary. Each pass:
+`status.lastRetentionRunTime`) on clusters that have a policy, an object store
+or volume snapshots, and an established primary. Each pass:
 
 1. **Expires old base backups.** A base backup is deletable when its
    `completedAt` is older than `now - window`. Its whole archive directory
@@ -181,9 +198,18 @@ and an established primary. Each pass:
    the window. A cluster must always have something to recover from. So the
    deletable set is `{expired} \ {newest}`.
 3. **Expires uncoverable binlog segments.** The PITR horizon is the oldest
-   *retained* base backup's start time. Binlog segments whose last event predates
-   that horizon can no longer be replayed onto any retained base, so they are
-   deleted and `_index.json` is rewritten to match. A binlog only expires behind
+   *retained* base backup's start time. A binlog segment expires when its last
+   event predates that horizon and every retained base backup's anchor already
+   holds its transactions, so it can no longer be replayed onto any retained
+   base (see [finding the expired binlogs](#finding-the-expired-binlogs)). Only the
+   writable primary writes `_index.json`, so retention first asks it to drop
+   them (`binlogs/_retention.json`) and deletes them on a later pass, once the
+   index no longer lists them: the index never names a deleted file. A file
+   requested on an earlier pass is deleted only while its manifest still says
+   it expired, and one requested because its manifest was gone is never
+   carried over. With no
+   writable primary running, nothing applies the request and no binlog is
+   deleted. A binlog only expires behind
    an expired base backup, so a pass lists the archive but reads per-file
    manifests only when step 1 expired something; the usual pass that expires
    nothing reads the index and nothing else from the archive. A pass that does
@@ -192,20 +218,55 @@ and an established primary. Each pass:
 4. **Expires old logical backups** on the same window, keeping the newest one.
    Dumps are counted on their own: they never keep a base backup or a binlog
    alive, and they never count as the newest base backup.
+5. **Expires old volume snapshot Backups** on the same window. The Backup and
+   its VolumeSnapshots are deleted, whatever the Backup's `reclaimPolicy`.
+   Snapshots keep their own floor: the newest snapshot Backup is always kept,
+   and a recent snapshot never expires the newest object-store backup. Retained
+   snapshots count for the horizon in step 3, so the archive keeps the binlogs
+   their point-in-time recovery needs. A cluster without an object store only
+   runs this step.
 
 With a separate archive store, base and logical backups expire in
-`spec.backup.objectStore` and binlog segments and the index in the archive
-store; the horizon still comes from the retained base backups.
+`spec.backup.objectStore` and binlog segments in the archive store; the
+horizon still comes from the retained base backups.
 
 Binlog GC is conservative: a segment with an unknown (zero) last-event time is
-kept rather than risk shortening the PITR window. The index is rewritten **last**,
-so a mid-run failure leaves a still-valid index and orphans are cleaned on the
-next pass.
+kept rather than risk shortening the PITR window. Retention never writes the
+index: a mid-run failure leaves it as the primary last wrote it, and the
+binlogs that pass would have expired wait for the next pass that expires a
+base backup.
 
 #### Finding the expired binlogs
 
-A binlog expires when its last event predates the horizon. The pass finds those
-files from two clues and deletes a file only when both agree:
+A binlog expires when its last event predates the horizon and every retained
+base backup already holds its transactions. The second condition matters for a
+backup taken on a lagging replica (the default `prefer-standby` target picks
+any Ready replica). Its data stops at the replica's position, which can be
+minutes behind the primary when the backup starts, so the binlogs between that
+position and the start time end before the horizon and yet recovery from that
+backup replays them. The pass compares each candidate file's GTIDs, from its
+manifest, with the anchor of every retained base backup: the anchor in an
+object-store backup's `metadata.json`, or a volume snapshot Backup's
+`status.endGTID`. The file stays while any anchor lacks one of its
+transactions:
+
+- **MySQL**: the anchor's GTID set must contain the file's. Transactions the
+  archive records as disowned (a dead branch, see the index's fork records) are
+  left out of the file's set first, since no later anchor holds them and
+  recovery never replays them.
+- **MariaDB**: in every replication domain the file holds, the anchor's
+  sequence number must have reached the file's highest one.
+
+When the comparison cannot be made, the file is judged by the horizon alone.
+This happens for a backup with no recorded anchor (a backup written before
+anchors were recorded, or a cold snapshot that completed without one), for an
+anchor that does not parse, and for a manifest that records no GTIDs. Expiry
+never stalls waiting for an anchor. A request carried over from an earlier pass
+is held to the same anchors, so the archiver is never asked to drop a file a
+retained backup still needs.
+
+The time condition is checked from two clues, and a file counts as behind the
+horizon only when both agree:
 
 - **When the file was uploaded**, which the listing gives for free. A file is
   uploaded after its last event was written, so only files uploaded more than
@@ -216,6 +277,9 @@ files from two clues and deletes a file only when both agree:
   considered, in each server's sequence order, the expired ones come first, so
   the pass searches for where they end instead of reading every manifest. This
   also covers a store whose clock runs behind and makes recent files look old.
+  The anchor check runs on the same manifests during the search: a server
+  writes its transactions in order, so the files an anchor holds also come
+  first, and the search reads no more manifests than before.
 
 The upload time errs towards keeping: a binlog uploaded long after it was
 written (a backlog, or a drain after a failover) stays until the horizon passes
@@ -263,6 +327,15 @@ Retention also needs credentials the operator may use; see
   [ScheduledBackup retention](#scheduledbackup-retention-backup-objects) below.
 - It is purely time-based. Count-based bounds live on the ScheduledBackup, not on
   the Cluster policy.
+- It does not run on a cluster that is not `Ready`, such as a hibernated
+  cluster or one without a primary. Nothing expires there, base backups
+  included.
+- It does not delete a binary log the index still lists. If the primary's
+  archiver does not apply the request, because archiving is off or the
+  archiver keeps failing, base backups still expire and binary logs do not.
+- It does not report a stalled or failing pass beyond an Info log line. Watch
+  the size of the archive store. See [Known risks and
+  limits](pitr.md#known-risks-and-limits).
 
 ## ScheduledBackup retention (Backup objects)
 

@@ -140,6 +140,18 @@ func TestReplayArgsValidation(t *testing.T) {
 	}
 }
 
+func TestReplayArgsMariaDBKeepsBinaryLog(t *testing.T) {
+	t.Parallel()
+	args, err := ReplayArgs(ReplayOptions{Files: []string{"a"}, StartPosition: 4, MariaDB: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"--start-position=4", "a"}
+	if !reflect.DeepEqual(args, want) {
+		t.Fatalf("ReplayArgs = %v, want %v", args, want)
+	}
+}
+
 func TestPurgeLogsStatement(t *testing.T) {
 	t.Parallel()
 	stmt, err := PurgeLogsStatement("binlog.000010")

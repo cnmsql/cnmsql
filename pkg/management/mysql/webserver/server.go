@@ -116,6 +116,13 @@ type BackupStreamer interface {
 	BackupStream(ctx context.Context, w io.Writer) (BackupResult, error)
 }
 
+// PoolerUserLister lists the accounts a pooler can proxy. It is optional: the
+// GET /pooler/users route is only served when the controller implements it.
+// The response carries password hashes and must never be logged.
+type PoolerUserLister interface {
+	ListPoolerUsers(ctx context.Context) (*user.PoolerUsersResponse, error)
+}
+
 // Response trailer names carrying a backup's post-stream result. Trailers (not
 // headers) because these are known only after the archive body is sent. They are
 // exported so the backup worker reads them off the stream response.
@@ -156,11 +163,19 @@ func Handler(controller InstanceController) http.Handler {
 	if streamer, ok := controller.(BackupStreamer); ok {
 		mux.HandleFunc("GET /cluster/backup", backupHandler(streamer))
 	}
+	if lister, ok := controller.(PoolerUserLister); ok {
+		mux.HandleFunc("GET /pooler/users", resultHandler(lister.ListPoolerUsers))
+	}
 	if streamer, ok := controller.(DumpStreamer); ok {
 		mux.HandleFunc("POST /cluster/dump", dumpHandler(streamer))
 	}
 	if streamer, ok := controller.(LoadStreamer); ok {
 		mux.HandleFunc("POST /cluster/load", loadHandler(streamer))
+	}
+	if quiescer, ok := controller.(SnapshotQuiescer); ok {
+		mux.HandleFunc("GET /cluster/snapshot", snapshotStateHandler(quiescer))
+		mux.HandleFunc("POST /cluster/snapshot/begin", snapshotBeginHandler(quiescer))
+		mux.HandleFunc("POST /cluster/snapshot/end", snapshotEndHandler(quiescer))
 	}
 	return mux
 }

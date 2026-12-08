@@ -290,8 +290,9 @@ func TestCheckForksStampsLegacyIndexOnce(t *testing.T) {
 	}
 }
 
-// A fork record lost to an index write race (a drain or retention rewrote the
-// index from an older copy) is re-detected: the transactions are still disowned.
+// A fork record missing from the copy a primary loads (one older than the
+// write that recorded it, or a pre-046 writer's) is re-detected: the
+// transactions are still disowned.
 func TestCheckForksRedetectsLostRecord(t *testing.T) {
 	t.Parallel()
 	store := newMemStore()
@@ -304,6 +305,7 @@ func TestCheckForksRedetectsLostRecord(t *testing.T) {
 		idx.Segments[i].Fork = nil
 	}
 	seedIndex(t, store, idx)
+	a.ForgetIndex()
 
 	report, err := a.CheckForks(context.Background())
 	if err != nil {
@@ -405,23 +407,19 @@ func TestArchiverReadsAuthorityPerIndexWrite(t *testing.T) {
 	}
 }
 
-// The archiver writes the index with a compare-and-swap. When retention drops
-// a forked segment between the archiver's read and its write, the archiver
-// rebases its fold on retention's index instead of writing back the copy it
-// read, which would resurrect the segment and its fork record.
-func TestArchiverRebasesTheIndexOnAConcurrentWrite(t *testing.T) {
+// Retention drops index entries through a request the archiver applies on its
+// next write (design 047). A segment it empties goes, fork record included,
+// and the archiver's own fold is kept.
+func TestArchiverAppliesTheRetentionRequest(t *testing.T) {
 	t.Parallel()
 	store := newMemStore()
 	old := oldSegment(otherUUID + ":1-219")
 	old.Fork = &objectstore.ArchiveFork{GTIDSet: otherUUID + ":219"}
 	seedIndex(t, store, objectstore.ArchiveIndex{Segments: []objectstore.ArchiveSegment{old}})
-	indexKey := testObjectStore.Bucket + "/" + objectstore.ArchiveIndexKey(testObjectStore, "demo")
-	store.beforeConditionalPut = func(key string) {
-		if key != indexKey {
-			return
-		}
-		store.beforeConditionalPut = nil
-		seedIndex(t, store, objectstore.ArchiveIndex{}) // retention dropped every segment
+	request := objectstore.RetentionRequest{Binlogs: map[string][]string{"old-identity": {"binlog.000007"}}}
+	if err := store.PutJSON(context.Background(), testObjectStore.Bucket,
+		objectstore.RetentionRequestKey(testObjectStore, "demo"), &request); err != nil {
+		t.Fatal(err)
 	}
 	src := &executedSource{executed: otherUUID + ":1-218," + testUUID + ":1-5"}
 
@@ -429,7 +427,7 @@ func TestArchiverRebasesTheIndexOnAConcurrentWrite(t *testing.T) {
 
 	idx := readIndex(t, store)
 	if _, ok := idx.Segment("old-identity"); ok {
-		t.Fatalf("the archiver resurrected the dropped segment: %+v", idx.Segments)
+		t.Fatalf("the requested segment is still listed: %+v", idx.Segments)
 	}
 	own, ok := idx.Segment(testUUID)
 	if !ok || len(own.Binlogs) != 1 {

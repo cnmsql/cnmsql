@@ -29,6 +29,7 @@ import (
 	mysqlv1alpha1 "github.com/cnmsql/cnmsql/api/v1alpha1"
 	"github.com/cnmsql/cnmsql/pkg/engine"
 	"github.com/cnmsql/cnmsql/pkg/management/mysql/objectstore"
+	"github.com/cnmsql/cnmsql/pkg/management/mysql/replication"
 	"github.com/cnmsql/cnmsql/pkg/management/mysql/webserver"
 )
 
@@ -69,9 +70,12 @@ func TestJudgeBackupsMarksADeadBranchBackup(t *testing.T) {
 			WithStatusSubresource(&mysqlv1alpha1.Backup{}).
 			WithObjects(cluster, dead, alive, tooNew).Build(),
 		Scheme: scheme,
-		updateArchiveIndex: func(_ context.Context, _ *mysqlv1alpha1.Cluster,
-			mutate func(*objectstore.ArchiveIndex, bool) (bool, error)) error {
-			_, err := mutate(index, true)
+		updateDisownedRecord: func(_ context.Context, _ *mysqlv1alpha1.Cluster,
+			fold func(*objectstore.ArchiveDisowned) (bool, error)) error {
+			if index.Disowned == nil {
+				index.Disowned = &objectstore.ArchiveDisowned{}
+			}
+			_, err := fold(index.Disowned)
 			return err
 		},
 	}
@@ -113,4 +117,63 @@ func TestJudgeBackupsMarksADeadBranchBackup(t *testing.T) {
 	if index.Disowned != nil {
 		t.Fatalf("judged against a non-writable instance: %+v", index.Disowned)
 	}
+}
+
+// A Backup judged dead whose transactions the surviving timeline holds after
+// all (the instance that held them was promoted) leaves the dead-branch
+// record: readers merge the record into the index, and a record that kept
+// them would refuse a backup the timeline holds whole.
+func TestJudgeBackupsRetractsARevivedBranchFromTheRecord(t *testing.T) {
+	ctx := context.Background()
+	cluster := archivingCluster()
+	readAt := time.Now()
+	dead := completedBackup("before-failover", gapUUID+":1-219", readAt.Add(-time.Hour))
+	other := completedBackup("other-branch", gapUUID+":1-218,"+deadSuccessorUUID+":1-60", readAt.Add(-time.Hour))
+	scheme := testScheme(t)
+	record := &objectstore.ArchiveDisowned{}
+	r := &ClusterReconciler{
+		Client: fake.NewClientBuilder().WithScheme(scheme).
+			WithStatusSubresource(&mysqlv1alpha1.Backup{}).
+			WithObjects(cluster, dead, other).Build(),
+		Scheme: scheme,
+		updateDisownedRecord: func(_ context.Context, _ *mysqlv1alpha1.Cluster,
+			fold func(*objectstore.ArchiveDisowned) (bool, error)) error {
+			_, err := fold(record)
+			return err
+		},
+	}
+	observed := observedCluster{
+		PrimaryName:       "demo-2",
+		PrimaryGTIDReadAt: readAt,
+		GTIDByInstance:    map[string]string{"demo-2": gapUUID + ":1-218," + deadSuccessorUUID + ":1-50"},
+		StatusByInstance:  map[string]*webserver.Status{"demo-2": {Role: webserver.RolePrimary}},
+	}
+	r.judgeBackups(ctx, cluster, observed)
+	if want := gapUUID + ":219," + deadSuccessorUUID + ":51-60"; !sameSet(t, record.GTIDSet, want) {
+		t.Fatalf("record = %q, want %q", record.GTIDSet, want)
+	}
+
+	// The former primary holding gapUUID:219 is promoted: the timeline now
+	// holds it, and only the other branch stays disowned.
+	observed.PrimaryName = "demo-1"
+	observed.PrimaryGTIDReadAt = readAt.Add(time.Minute)
+	observed.GTIDByInstance = map[string]string{"demo-1": gapUUID + ":1-219," + deadSuccessorUUID + ":1-50"}
+	observed.StatusByInstance = map[string]*webserver.Status{"demo-1": {Role: webserver.RolePrimary}}
+	r.judgeBackups(ctx, cluster, observed)
+	if want := deadSuccessorUUID + ":51-60"; !sameSet(t, record.GTIDSet, want) {
+		t.Fatalf("record after the failback = %q, want %q", record.GTIDSet, want)
+	}
+}
+
+func sameSet(t *testing.T, a, b string) bool {
+	t.Helper()
+	ab, err := replication.GTIDContains(a, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ba, err := replication.GTIDContains(b, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ab && ba
 }

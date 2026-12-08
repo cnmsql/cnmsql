@@ -221,6 +221,8 @@ when set, `spec.backup.objectStore` otherwise):
 <path>/<cluster>/binlogs/<server-uuid>/<binlog-file>.json
 <path>/<cluster>/binlogs/<server-uuid>/_archive_status.json
 <path>/<cluster>/binlogs/_index.json
+<path>/<cluster>/binlogs/_retention.json
+<path>/<cluster>/binlogs/_disowned.json
 ```
 
 The `path` value should be unique per environment. cnmsql checks for existing
@@ -274,6 +276,12 @@ The operations providers most often omit or restrict are not used at all:
 - No ETag-based integrity. ETag semantics differ across providers for multipart
   objects, so cnmsql verifies against SHA256 checksums it records in its own
   metadata.
+- No conditional writes, and no reliance on reading back the latest version of
+  an overwritten object. OpenStack Swift rejects `If-Match` on `PutObject` and
+  can serve the previous version of an object for minutes after it was
+  overwritten. Every object cnmsql overwrites has a single writer: the archive
+  index is written only by the writable primary, from its own copy (see
+  [PITR internals](pitr-internals.md)).
 
 Where a missing object is a legitimate outcome, it is reported as a miss rather
 than an error. That covers a retention pass re-running after an interruption and
@@ -299,6 +307,7 @@ to configure anything.
 | Ceph RGW | Expected to work | `forcePathStyle: true`. |
 | Cloudflare R2 | Expected to work | Leave `region` empty (cnmsql signs with `auto`, which is the only region R2 accepts). Do not set `serverSideEncryption`: R2 encrypts at rest unconditionally and rejects the header. |
 | Backblaze B2 | Expected to work | Use the S3-compatible endpoint for your bucket's region. Do not set `storageClass`. |
+| OpenStack Swift (`s3api`) | Expected to work | `forcePathStyle: true`. Conditional writes are not supported and overwrites are eventually consistent; cnmsql needs neither. |
 | GCS (XML interop) | Expected to work | Uses the V1 listing fallback described above. Requires HMAC interoperability keys, not a service-account JSON. |
 
 "Verified" means the conformance suite below passes against it. The rest match
