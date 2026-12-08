@@ -45,6 +45,23 @@
       ],
       allowedVersions: '<0.2.0',
     },
+    // kustomize api/kyaml v0.21.3 and kube-openapi after 2026-08-21 move to
+    // sigs.k8s.io/structured-merge-diff/v7, but k8s.io/apimachinery v0.37.x
+    // still builds against v6, so the module stops compiling. Lift both rules
+    // with the k8s.io bump that switches to structured-merge-diff v7.
+    {
+      matchPackageNames: [
+        'sigs.k8s.io/kustomize/api',
+        'sigs.k8s.io/kustomize/kyaml',
+      ],
+      allowedVersions: '<0.21.3',
+    },
+    {
+      matchPackageNames: [
+        'k8s.io/kube-openapi',
+      ],
+      enabled: false,
+    },
   ],
   // The kind_versions.json *array* (the spread of k8s minors the e2e matrix
   // sweeps) is NOT managed here: Renovate would collapse every entry onto the
