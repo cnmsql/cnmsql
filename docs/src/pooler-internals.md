@@ -247,7 +247,10 @@ Renewed certificates are loaded with `PROXYSQL RELOAD TLS`, without a restart.
   2.7 rejects MySQL 9's default `caching_sha2_password` hashes.
 - `/healthz` reports that the ProxySQL child runs. `/readyz` reports that
   routing and accounts were applied at least once, the version is supported,
-  and the main listener answers. ProxySQL runs with `--exit-on-error`, and the
+  and a socket listens on the main port. The manager reads that from
+  `/proc/net/tcp` and does not connect, because ProxySQL logs a warning for
+  every connection that closes before its handshake. ProxySQL runs with
+  `--exit-on-error`, and the
   manager exits when the child exits, so a crash restarts the container
   instead of leaving it degraded.
 - The REST API (port 6070) is on only for the Prometheus `/metrics`

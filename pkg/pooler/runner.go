@@ -21,13 +21,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -103,7 +101,7 @@ func newRunner(opts RunOptions) *runner {
 	return &runner{
 		opts:    opts,
 		tls:     tlsPathsIn(opts.SecretsDir),
-		health:  newHealth(net.JoinHostPort("127.0.0.1", strconv.Itoa(mainPort))),
+		health:  newHealth(func() bool { return listeningOn("/proc/net", mainPort) }),
 		monitor: &monitorSync{dir: filepath.Join(opts.SecretsDir, monitorSubdir)},
 		syncNow: make(chan struct{}, 1),
 		reapply: make(chan struct{}, 1),
