@@ -90,6 +90,9 @@ type runner struct {
 	// tlsReloadPending is set when the datadir certificate copies changed and
 	// PROXYSQL RELOAD TLS has not succeeded since. Used by the user loop only.
 	tlsReloadPending bool
+	// userSyncFailure is the last user sync error logged. Used by the user
+	// loop only.
+	userSyncFailure repeatedError
 
 	mu      sync.Mutex
 	servers []v1alpha1.PoolerServer
@@ -518,11 +521,40 @@ func (r *runner) syncUsers(ctx context.Context) bool {
 	syncCtx, cancel := context.WithTimeout(ctx, userFetchTimeout+10*time.Second)
 	defer cancel()
 	if err := syncUsersOnce(syncCtx, r.users, r.currentServers(), r.applier); err != nil {
-		log.Info("Could not sync pooler users, keeping the current ones", "error", err.Error())
+		if r.userSyncFailure.failed(err) {
+			log.Info("Could not sync pooler users, keeping the current ones", "error", err.Error())
+		}
 		return false
+	}
+	if r.userSyncFailure.recovered() {
+		log.Info("Synced pooler users again")
 	}
 	r.health.markUsersApplied()
 	return true
+}
+
+// repeatedError tracks a failure that a loop retries, so it is logged when it
+// starts or changes, not on every retry. Without it, a Cluster with no primary
+// logged the same user sync error every 5 seconds.
+type repeatedError struct {
+	last string
+}
+
+// failed records err and reports whether it differs from the last one.
+func (e *repeatedError) failed(err error) bool {
+	msg := err.Error()
+	if msg == e.last {
+		return false
+	}
+	e.last = msg
+	return true
+}
+
+// recovered clears the failure and reports whether there was one.
+func (e *repeatedError) recovered() bool {
+	had := e.last != ""
+	e.last = ""
+	return had
 }
 
 // Drain pauses ProxySQL so it accepts no new client connections, then waits
