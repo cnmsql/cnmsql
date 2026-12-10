@@ -274,9 +274,6 @@ Renewed certificates are loaded with `PROXYSQL RELOAD TLS`, without a restart.
   webhook refuses it. The planned design uses ProxySQL's GTID-aware routing,
   with the instance manager serving the GTID feed. MariaDB will not support
   it.
-- **The default image is upstream `proxysql/proxysql:3.0.13`.** Design 046
-  plans a cnmsql-built image, with the same signing, SBOM and scanning as the
-  instance images, before 0.11.0 is released.
 - **No in-place upgrade for pooler pods.** An operator upgrade rolls them,
   and client connections on a pod that exits are lost.
 - **Stale password window.** After `ALTER USER`, the old password passes the

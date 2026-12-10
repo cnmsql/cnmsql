@@ -1,6 +1,6 @@
 # 046 — Pooler (ProxySQL)
 
-Status: accepted (2026-11-29)
+Status: done (2026-12-10)
 
 Decided with the maintainer: ProxySQL; the operator computes routing and an
 in-pod manager applies it; users copied from `mysql.user` through the
@@ -448,9 +448,9 @@ to trigger an early sync. Accounts created in SQL wait for the next tick.
   manager makes no assumption about the image beyond a `proxysql` binary on
   `PATH`: it writes its config to the `scratch-data` volume and starts
   `proxysql --foreground -c <config> -D <datadir on emptyDir>`, and the pod
-  runs as a non-root uid set by the operator. The containers-repo image is a
-  separate PR that must land before the 0.11 release, at which point the
-  default switches to it.
+  runs as a non-root uid set by the operator. The containers-repo image
+  (`ghcr.io/cnmsql/cnmsql-proxysql`, containers PR #23) is the default from
+  0.11.0 on.
 - The operator pins a default (`defaultPoolerImage`, next to
   `defaultInstanceImage`), overridable by the operator flag `--pooler-image`
   and by `spec.imageName`. Renovate bumps both.

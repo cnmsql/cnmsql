@@ -81,5 +81,18 @@
         '# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)(?: versioning=(?<versioning>\\S+))?(?: extractVersion=(?<extractVersion>\\S+))?\\s+[A-Za-z0-9_]+?_VERSION\\s*:\\s*["\']?(?<currentValue>.+?)["\']?\\s',
       ],
     },
+    // Image defaults compiled into Go, annotated on the line above, e.g. the
+    // Pooler's ProxySQL image:
+    //   // renovate: datasource=docker depName=ghcr.io/cnmsql/cnmsql-proxysql
+    //   const defaultPoolerImage = "ghcr.io/cnmsql/cnmsql-proxysql:3.0.13"
+    {
+      customType: 'regex',
+      managerFilePatterns: [
+        '/\\.go$/',
+      ],
+      matchStrings: [
+        '// renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\s+[^\\n]*?"[^"\\n]*?:(?<currentValue>[^"@\\s]+)"',
+      ],
+    },
   ],
 }

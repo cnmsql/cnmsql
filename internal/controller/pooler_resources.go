@@ -40,8 +40,9 @@ import (
 
 // defaultPoolerImage is the ProxySQL image a Pooler runs when neither
 // spec.imageName nor the operator's --pooler-image flag names one (design 046
-// section 7). It switches to ghcr.io/cnmsql/cnmsql-proxysql once that exists.
-const defaultPoolerImage = "proxysql/proxysql:3.0.13"
+// section 7): the cnmsql-built ProxySQL image from the containers repo.
+// renovate: datasource=docker depName=ghcr.io/cnmsql/cnmsql-proxysql
+const defaultPoolerImage = "ghcr.io/cnmsql/cnmsql-proxysql:3.0.13"
 
 const (
 	poolerContainerName = "proxysql"
@@ -65,7 +66,7 @@ const (
 	// <pooler>-admin Secret.
 	poolerAdminPasswordKey = "password"
 
-	// poolerUID runs ProxySQL as the upstream image's proxysql user, never root.
+	// poolerUID runs ProxySQL as the image's proxysql user (uid 999), never root.
 	poolerUID                 = int64(999)
 	poolerGracePeriodSeconds  = int64(60)
 	poolerDataVolumeName      = "proxysql-data"
