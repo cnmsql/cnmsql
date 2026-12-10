@@ -109,6 +109,14 @@ While the writer hostgroup is empty, ProxySQL holds new queries for up to
 `proxysql.cnf` and tunable through `spec.proxysql.parameters`). A switchover
 that completes in that window looks like a stall to clients.
 
+ProxySQL resolves server names through its own DNS cache. The routing table
+names each instance by its headless Service, and a recreated pod returns under
+the same name with a new address. `proxysql.cnf` therefore refreshes the cache
+every second, with a 10-second TTL, instead of using ProxySQL's 60-second
+refresh and 5-minute TTL. The test
+`pkg/pooler/config_integration_test.go` replaces a backend under the same name
+and checks that ProxySQL follows it.
+
 ### Safety does not depend on routing
 
 A pooler pod whose watch has stalled can keep a demoted or partitioned

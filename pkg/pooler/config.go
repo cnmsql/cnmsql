@@ -50,6 +50,11 @@ const (
 	instancePort  = 8080
 	configName    = "proxysql.cnf"
 	monitorSubdir = "monitor"
+
+	// dnsCacheTTLMillis and dnsCacheRefreshMillis bound how long ProxySQL
+	// dials a stale address after an instance pod is recreated.
+	dnsCacheTTLMillis     = 10000
+	dnsCacheRefreshMillis = 1000
 )
 
 // TLSPaths are the mounted certificate files a pooler pod uses.
@@ -104,6 +109,14 @@ func renderConfig(adminPassword, monitorUser, monitorPassword string, tls TLSPat
 	fmt.Fprintf(&b, "\tmonitor_username=%s\n", cnfString(monitorUser))
 	fmt.Fprintf(&b, "\tmonitor_password=%s\n", cnfString(monitorPassword))
 	b.WriteString("\tconnect_timeout_server_max=10000\n")
+	// Servers are per-instance headless Services, so a restarted pod comes
+	// back under the same name with a new address. ProxySQL's DNS cache
+	// defaults (5 minute TTL, 1 minute refresh) kept it dialling the old
+	// address for minutes after a rolling restart.
+	fmt.Fprintf(&b, "\tmonitor_local_dns_cache_ttl=%d\n", dnsCacheTTLMillis)
+	fmt.Fprintf(&b, "\tmonitor_local_dns_cache_refresh_interval=%d\n", dnsCacheRefreshMillis)
+	// The default dumps every server table to the log on each routing load.
+	b.WriteString("\thostgroup_manager_verbose=0\n")
 	b.WriteString("}\n")
 	return b.String()
 }
