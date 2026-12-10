@@ -250,12 +250,18 @@ func TestPoolerStatusWriterUnavailableReasons(t *testing.T) {
 	noPrimary := poolerTestCluster()
 	noPrimary.Status.CurrentPrimary = ""
 	noPrimary.Status.TargetPrimary = ""
+	// A new Cluster names its first primary in targetPrimary before any
+	// instance is primary: nothing is switching over.
+	bootstrapping := poolerTestCluster()
+	bootstrapping.Status.CurrentPrimary = ""
+	bootstrapping.Status.TargetPrimary = "demo-1"
 	for name, tc := range map[string]struct {
 		cluster *mysqlv1alpha1.Cluster
 		reason  string
 	}{
-		"switchover": {switchover, "SwitchoverInProgress"},
-		"no primary": {noPrimary, "NoPrimary"},
+		"switchover":    {switchover, "SwitchoverInProgress"},
+		"no primary":    {noPrimary, "NoPrimary"},
+		"bootstrapping": {bootstrapping, "NoPrimary"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

@@ -178,7 +178,9 @@ func writerAvailableCondition(cluster *mysqlv1alpha1.Cluster, servers []mysqlv1a
 	case cluster.IsReplica():
 		cond.Reason = poolerReasonReplicaCluster
 		cond.Message = "The Cluster is a replica cluster; writes are not routed"
-	case switchoverInProgress(cluster):
+	// A new Cluster sets targetPrimary before it has a current primary; that
+	// is a bootstrap, not a switchover.
+	case cluster.Status.CurrentPrimary != "" && switchoverInProgress(cluster):
 		cond.Reason = poolerReasonSwitchoverInProgress
 		cond.Message = fmt.Sprintf("Switchover from %s to %s in progress",
 			cluster.Status.CurrentPrimary, cluster.Status.TargetPrimary)
