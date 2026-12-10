@@ -354,7 +354,7 @@ Split, Instances, Ready and Age. The `scale` subresource maps to
 | `readOnlyPort` | bool | `true` | Exposes port 3307 (replicas only) on the Service. `false` removes it from the Service only: the pods still listen, and still send everything there to replicas. |
 | `readWriteSplit.enabled` | bool | `false` | Sends plain `SELECT` statements on port 3306 to replicas. See [Read/write splitting](#readwrite-splitting). |
 | `readWriteSplit.consistency` | `Eventual` \| `ReadYourWrites` | `Eventual` | Consistency of split reads. `ReadYourWrites` is refused by the webhook until it is implemented. |
-| `imageName` | string | operator default | ProxySQL image (3.0 or newer). The installation default is `proxysql/proxysql:3.0.13`, or the operator's `--pooler-image`. |
+| `imageName` | string | operator default | ProxySQL image (3.0 or newer). The installation default is `ghcr.io/cnmsql/cnmsql-proxysql:3.0.13`, or the operator's `--pooler-image`. |
 | `proxysql.parameters` | map[string]string | none | ProxySQL global variables. Only `mysql-*` keys. `admin-*` keys and the [variables the operator owns](#tuning-proxysql) are refused. |
 | `template.metadata` | labels, annotations | none | Added to the pods. Label keys reserved by cnmsql are dropped. |
 | `template.resources` | ResourceRequirements | none | Resources of the `proxysql` container. |

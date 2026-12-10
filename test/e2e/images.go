@@ -34,7 +34,8 @@ var instanceImage = instanceImageFor(sampleVersion())
 // compiled default is the same image; the specs set it explicitly on the Pooler
 // so the image loaded into Kind is the one used. Overridable with
 // E2E_PROXYSQL_IMAGE.
-var proxysqlImage = envOr("E2E_PROXYSQL_IMAGE", "proxysql/proxysql:3.0.13")
+// renovate: datasource=docker depName=ghcr.io/cnmsql/cnmsql-proxysql
+var proxysqlImage = envOr("E2E_PROXYSQL_IMAGE", "ghcr.io/cnmsql/cnmsql-proxysql:3.0.13")
 
 // mariadbSampleVersion is the MariaDB version used by the MariaDB e2e specs.
 // Overridable with E2E_MARIADB_VERSION so CI can pin a specific MariaDB release.

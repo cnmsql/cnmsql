@@ -1,6 +1,6 @@
 # 047 — One writer for the binlog archive index
 
-Status: in-progress (2026-12-01)
+Status: done (2026-12-10)
 
 Related: 009 (binlog archiving / PITR), 038 (archive seams, fork detection),
 039 (PITR archive safety), 041 (primary-only binlog archiving).
