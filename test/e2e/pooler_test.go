@@ -107,6 +107,51 @@ var _ = Describe("Pooler", Ordered, Label("feature"), func() {
 		e.expectHardFailover(instances)
 	})
 
+	It("reaches a recreated replica at its new address within seconds", func() {
+		// An instance keeps its Service name across a pod recreation but gets
+		// a new IP. ProxySQL's default DNS cache kept the old address for up
+		// to five minutes; proxysql.cnf refreshes it every second. The bound
+		// covers the operator marking the instance ONLINE, one refresh and
+		// ProxySQL's 10 s shun recovery, and stays well under the old 5
+		// minutes, so it is not scaled by e2eTimeout.
+		const maxLag = 90 * time.Second
+
+		replica := otherInstance(e.cluster, instances, clusterPrimary(e.cluster))
+		var oldIP string
+		Eventually(func(g Gomega) { oldIP = podIP(g, replica) }, e2eTimeout(time.Minute), 3*time.Second).Should(Succeed())
+
+		By("recreating replica " + replica)
+		_, err := kubectl("delete", "pod", replica, "-n", testNamespace, "--wait=true", "--timeout=3m")
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func(g Gomega) {
+			ip := podIP(g, replica)
+			if ip == oldIP {
+				GinkgoWriter.Printf("%s came back on its old address %s\n", replica, ip)
+			}
+		}, e2eTimeout(10*time.Minute), 3*time.Second).Should(Succeed())
+		By("reaching it through the read-only port of every pooler pod")
+		// The read-only port balances across the replicas, so each pod is
+		// sampled until one query lands on the recreated one.
+		reached := map[string]bool{}
+		Eventually(func(g Gomega) {
+			for _, pod := range e.pods() {
+				if reached[pod] {
+					continue
+				}
+				ip := podIP(g, pod)
+				out, err := e.queryAt(ip, 6034, e.user, e.password, true, "SELECT @@hostname;")
+				if err == nil && out == replica {
+					reached[pod] = true
+				}
+			}
+			for _, pod := range e.pods() {
+				g.Expect(reached).To(HaveKey(pod), "pooler pod %s has not reached %s", pod, replica)
+			}
+		}, maxLag, time.Second).Should(Succeed())
+		expectClusterReady(e.cluster, instances, 10*time.Minute)
+		e.expectHealthy()
+	})
+
 	It("removes the read-only port from the Service when readOnlyPort is false", func() {
 		e.patch(`{"readOnlyPort":false}`)
 		Eventually(func() string {
