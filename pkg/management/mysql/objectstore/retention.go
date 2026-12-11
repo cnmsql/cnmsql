@@ -374,7 +374,8 @@ func ReadBinlogManifests(client *Client, bucket string) ManifestReader {
 }
 
 // binlogDeleteConcurrency is how many archived binlogs a retention pass deletes
-// at once. Deletes stay one object per request (see Client.Remove).
+// at once. Each is one request per object rather than a RemoveKeys batch, so
+// that a file is always gone before its manifest.
 const binlogDeleteConcurrency = 8
 
 // ApplyBackupExpiry deletes the expired base backups from the store holding

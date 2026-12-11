@@ -227,9 +227,10 @@ func TestConformance(t *testing.T) {
 		}
 	})
 
-	// Expiring a base backup drops its whole directory. No provider supports
-	// deleting a prefix in one call, so this expands to per-object deletes —
-	// the cleanup path the issue that prompted this suite was about.
+	// Expiring a base backup, deleting a Backup and deleting a Cluster drop a
+	// whole directory. No provider supports deleting a prefix in one call, so
+	// this lists it and deletes the keys through the multi-object API, falling
+	// back to single-key deletes on a store without it.
 	t.Run("RemovePrefix empties the prefix", func(t *testing.T) {
 		if err := h.client.RemovePrefix(ctx, h.bucket, h.prefix); err != nil {
 			t.Fatal(err)

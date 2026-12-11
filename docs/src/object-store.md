@@ -261,15 +261,13 @@ cnmsql restricts itself to the part of the S3 API that compatible stores
 implement consistently. The whole of it is `PutObject` (including multipart
 uploads of unknown length, which is how a streamed base backup is written),
 `GetObject`, `HeadObject`, `ListObjectsV2` (with a fallback to the original
-listing API, see below), and `DeleteObject` on a single key.
+listing API, see below), `DeleteObject` on a single key, and the multi-object
+`DeleteObjects` (with a fallback to single-key deletes, see below).
 
 The operations providers most often omit or restrict are not used at all:
 
-- No bulk delete. Expiring a base backup deletes its objects one request at a
-  time rather than through the `POST ?delete` multi-object API. Retention is
-  slower on a large archive, but it works everywhere.
 - No prefix delete. No provider offers one, so "delete this backup directory" is
-  always a list followed by per-object deletes.
+  always a list followed by deletes of the objects listed.
 - No bucket lifecycle, versioning, tagging or ACL calls. cnmsql drives retention
   itself, so a bucket with no lifecycle policy configured behaves exactly as
   documented here.
@@ -297,6 +295,26 @@ interop API is the one you are most likely to meet. cnmsql detects the rejection
 and falls back to V1 listing for the rest of the process's life. You do not need
 to configure anything.
 
+### Bulk delete fallback
+
+Deleting a Cluster's archive, deleting a Backup, and expiring a base backup
+remove a whole directory of objects. cnmsql lists the directory and deletes the
+objects 1000 per request through the multi-object `DeleteObjects` API
+(`POST ?delete`), so wiping a large archive takes a few requests rather than one
+per object.
+
+That API is the operation S3-compatible stores most often omit. When an endpoint
+rejects the request as a whole (a 400, 404, 405 or 501), or answers it with
+something other than a delete result, cnmsql deletes the objects one request
+each, 16 at a time. A store without the API pays one rejected request per
+cleanup. A 403 is reported rather than retried, because single-key deletes need
+the same permission. A key the store reports as already missing counts as
+deleted. You do not need to configure anything.
+
+Expiring archived binlogs still deletes one object per request, because each
+file has to go before its manifest (see
+[Backup retention and deletion](backup-retention-deletion.md)).
+
 ### Provider matrix
 
 | Provider | Status | Notes |
@@ -308,7 +326,7 @@ to configure anything.
 | Cloudflare R2 | Expected to work | Leave `region` empty (cnmsql signs with `auto`, which is the only region R2 accepts). Do not set `serverSideEncryption`: R2 encrypts at rest unconditionally and rejects the header. |
 | Backblaze B2 | Expected to work | Use the S3-compatible endpoint for your bucket's region. Do not set `storageClass`. |
 | OpenStack Swift (`s3api`) | Expected to work | `forcePathStyle: true`. Conditional writes are not supported and overwrites are eventually consistent; cnmsql needs neither. |
-| GCS (XML interop) | Expected to work | Uses the V1 listing fallback described above. Requires HMAC interoperability keys, not a service-account JSON. |
+| GCS (XML interop) | Expected to work | Uses the V1 listing fallback described above. Has no multi-object delete, so objects are deleted one request each. Requires HMAC interoperability keys, not a service-account JSON. |
 
 "Verified" means the conformance suite below passes against it. The rest match
 each provider's documented API surface but nobody has run the suite against them.

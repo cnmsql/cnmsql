@@ -22,6 +22,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -120,10 +121,14 @@ func TestClusterReclaimRetainRemovesFinalizer(t *testing.T) {
 func TestClusterDeleteWipesWholeArchive(t *testing.T) {
 	t.Parallel()
 
+	// Deletes can arrive concurrently.
+	var mu sync.Mutex
 	var deleted []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
+			mu.Lock()
 			deleted = append(deleted, r.URL.Path)
+			mu.Unlock()
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -161,6 +166,8 @@ func TestClusterDeleteWipesWholeArchive(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	mu.Lock()
+	defer mu.Unlock()
 	if len(deleted) != 2 {
 		t.Fatalf("expected the whole archive prefix (2 objects) to be deleted, got %d: %v", len(deleted), deleted)
 	}

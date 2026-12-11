@@ -17,6 +17,7 @@ limitations under the License.
 package objectstore
 
 import (
+	"encoding/xml"
 	"errors"
 	"net/http"
 
@@ -49,6 +50,42 @@ func IsNotFound(err error) bool {
 	}
 	switch response.Code {
 	case minio.NoSuchKey, minio.NoSuchBucket, "NotFound", "NoSuchVersion":
+		return true
+	default:
+		return false
+	}
+}
+
+// isUnsupportedBulkDelete reports whether err is an endpoint telling us it does
+// not implement the multi-object delete API (POST ?delete). A store without it
+// answers the request with a 501, or routes it nowhere and answers 400, 404 or
+// 405, or handles it as some other request and answers 200 with a body that is
+// not a delete result. The caller then falls back to single-key deletes.
+//
+// Only an answer to the request as a whole counts. The SDK reports a rejection
+// against every key of the batch with the HTTP status set, and a body it cannot
+// decode as one error naming no key, whereas a key the store failed to delete
+// inside a successful request comes back with an error code alone. A 403 is not
+// treated as unsupported: single-key deletes need the same permission, so
+// retrying them would only hide the credentials problem.
+func isUnsupportedBulkDelete(err error) bool {
+	if _, ok := errors.AsType[*xml.SyntaxError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[xml.UnmarshalError](err); ok {
+		return true
+	}
+	response, ok := asErrorResponse(err)
+	if !ok || response.StatusCode == 0 {
+		return false
+	}
+	switch response.StatusCode {
+	case http.StatusOK, http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed,
+		http.StatusNotImplemented:
+		return true
+	}
+	switch response.Code {
+	case "NotImplemented", "MethodNotAllowed":
 		return true
 	default:
 		return false
