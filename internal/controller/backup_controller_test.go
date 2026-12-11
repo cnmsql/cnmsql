@@ -24,6 +24,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -620,10 +621,14 @@ func TestBackupFailsWithoutObjectStore(t *testing.T) {
 func TestBackupDeleteWithFinalizerCleansObjectStore(t *testing.T) {
 	t.Parallel()
 
+	// Deletes can arrive concurrently.
+	var mu sync.Mutex
 	var deleted []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
+			mu.Lock()
 			deleted = append(deleted, r.URL.Path)
+			mu.Unlock()
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -663,6 +668,8 @@ func TestBackupDeleteWithFinalizerCleansObjectStore(t *testing.T) {
 
 	reconcileBackup(t, reconciler, backup)
 
+	mu.Lock()
+	defer mu.Unlock()
 	if len(deleted) != 2 {
 		t.Fatalf("expected 2 object deletions, got %d: %v", len(deleted), deleted)
 	}
@@ -1204,10 +1211,14 @@ func TestBackupReclaimRetainStripsFinalizer(t *testing.T) {
 func TestBackupCleanupUsesStatusObjectStoreWhenClusterGone(t *testing.T) {
 	t.Parallel()
 
+	// Deletes can arrive concurrently.
+	var mu sync.Mutex
 	var deleted []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
+			mu.Lock()
 			deleted = append(deleted, r.URL.Path)
+			mu.Unlock()
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -1250,6 +1261,8 @@ func TestBackupCleanupUsesStatusObjectStoreWhenClusterGone(t *testing.T) {
 
 	reconcileBackup(t, reconciler, backup)
 
+	mu.Lock()
+	defer mu.Unlock()
 	if len(deleted) != 2 {
 		t.Fatalf("expected 2 object deletions from the status snapshot, got %d: %v", len(deleted), deleted)
 	}

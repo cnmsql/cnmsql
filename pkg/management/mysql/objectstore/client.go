@@ -233,6 +233,10 @@ type Client struct {
 	// listV1 is set once a ListObjectsV2 call has been rejected by the endpoint,
 	// after which every listing uses the V1 API. See listObjects.
 	listV1 atomic.Bool
+	// singleDelete is set once a multi-object delete has been rejected by the
+	// endpoint, after which RemoveKeys deletes one key per request. See
+	// RemoveKeys.
+	singleDelete atomic.Bool
 }
 
 // NewClient builds an object-store client from cfg.
@@ -618,35 +622,6 @@ func (c *Client) listObjectsWith(ctx context.Context, bucket, prefix string, rec
 		}
 	}
 	return infos, nil
-}
-
-// Remove deletes a single object. A not-found object is treated as success.
-//
-// Deletion is deliberately one object per request: the bulk DeleteObjects (POST
-// ?delete) API is the operation S3-compatible stores most often omit, and no
-// provider lets us delete a prefix in a single call, so RemovePrefix expands to
-// per-object deletes that every store supports.
-func (c *Client) Remove(ctx context.Context, bucket, key string) error {
-	err := c.mc.RemoveObject(ctx, bucket, key, minio.RemoveObjectOptions{})
-	if err != nil && !IsNotFound(err) {
-		return fmt.Errorf("removing s3://%s/%s: %w", bucket, key, err)
-	}
-	return nil
-}
-
-// RemovePrefix deletes every object under bucket/prefix. It is used to drop an
-// expired base backup directory (archive + metadata) wholesale.
-func (c *Client) RemovePrefix(ctx context.Context, bucket, prefix string) error {
-	objects, err := c.ListObjects(ctx, bucket, prefix, true)
-	if err != nil {
-		return err
-	}
-	for _, object := range objects {
-		if err := c.Remove(ctx, bucket, object.Key); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // Exists reports whether bucket/key exists. A not-found response is reported as
