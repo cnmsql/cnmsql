@@ -17,6 +17,7 @@ limitations under the License.
 package engine
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -64,13 +65,8 @@ func TestMySQLVersionFacet(t *testing.T) {
 		}
 	}
 
-	if len(eng.UpgradeChain()) != len(version.UpgradeSeriesChain) {
-		t.Errorf("UpgradeChain len = %d, want %d", len(eng.UpgradeChain()), len(version.UpgradeSeriesChain))
-	}
-	for i := range eng.UpgradeChain() {
-		if eng.UpgradeChain()[i] != version.UpgradeSeriesChain[i] {
-			t.Errorf("UpgradeChain[%d] = %v, want %v", i, eng.UpgradeChain()[i], version.UpgradeSeriesChain[i])
-		}
+	if got := eng.Releases(); !slices.Equal(got, version.MySQLReleases) {
+		t.Errorf("Releases() = %v, want %v", got, version.MySQLReleases)
 	}
 
 	pairs := []struct{ from, to string }{
@@ -337,7 +333,7 @@ func TestMariaDBFacets(t *testing.T) {
 		ClientsVarSource:  "Rpl_semi_sync_master_clients",
 		WaitPointVar:      "rpl_semi_sync_master_wait_point",
 	}
-	for _, s := range []string{"10.11.9", "11.4.3", "12.3.2"} {
+	for _, s := range []string{"10.11.9", "11.4.3", "11.8.5", "12.3.2", "13.1.2"} {
 		sv := mustVersion(t, s)
 		if n := eng.SemiSync(sv); n != want {
 			t.Errorf("MariaDB SemiSync(%s) = %+v, want %+v", s, n, want)
@@ -359,7 +355,7 @@ func TestMariaDBVersionFacet(t *testing.T) {
 		t.Errorf("ParseServerVersion(%q) = %v, want %v", raw, got, want)
 	}
 
-	// Series: all 11.x runtime versions map to catalog series 11.4.
+	// Series: a runtime version maps to its major.minor catalog series.
 	seriesTests := []struct {
 		runtime string
 		series  version.Version
@@ -376,42 +372,70 @@ func TestMariaDBVersionFacet(t *testing.T) {
 		}
 	}
 
-	// Upgrade chain.
-	chain := eng.UpgradeChain()
-	expectedChain := []version.Version{
-		{Major: 10, Minor: 11},
-		{Major: 11, Minor: 4},
-		{Major: 12, Minor: 3},
-	}
-	if len(chain) != len(expectedChain) {
-		t.Fatalf("UpgradeChain len = %d, want %d", len(chain), len(expectedChain))
-	}
-	for i := range chain {
-		if chain[i] != expectedChain[i] {
-			t.Errorf("UpgradeChain[%d] = %v, want %v", i, chain[i], expectedChain[i])
-		}
+	if err := eng.Releases().Validate(); err != nil {
+		t.Error(err)
 	}
 
-	// CheckUpgrade validates against the MariaDB chain.
+	// Release registry: the LTS series, in order.
+	var lts []version.Version
+	for _, rel := range eng.Releases() {
+		if rel.LTS {
+			lts = append(lts, rel.Series)
+		}
+	}
+	wantLTS := []version.Version{
+		{Major: 10, Minor: 11},
+		{Major: 11, Minor: 4},
+		{Major: 11, Minor: 8},
+		{Major: 12, Minor: 3},
+	}
+	if !slices.Equal(lts, wantLTS) {
+		t.Errorf("LTS series = %v, want %v", lts, wantLTS)
+	}
+
+	// CheckUpgrade validates against the MariaDB registry. wantErr is a
+	// substring of the expected error, empty when the upgrade is allowed.
 	upgradeTests := []struct {
 		from, to string
-		wantErr  bool
+		wantErr  string
 	}{
-		{"10.11.0", "11.4.0", false},
-		{"11.4.0", "12.3.0", false},
-		{"10.11.0", "12.3.0", true},   // skips 11.4
-		{"11.4.0", "10.11.0", true},   // downgrade
-		{"5.7.0", "10.11.0", true},    // unknown source
-		{"10.11.0", "10.11.5", false}, // patch bump within series
+		{"10.11.0", "10.11.5", ""}, // patch bump within series
+		// LTS to the next LTS.
+		{"10.11.0", "11.4.0", ""},
+		{"11.4.0", "11.8.0", ""},
+		{"11.8.0", "12.3.0", ""},
+		// 11.8 LTS can no longer be skipped (#322).
+		{"11.4.0", "12.3.0", "upgrade to 11.8 first"},
+		{"10.11.0", "12.3.0", "upgrade to 11.4 first"},
+		// LTS to a rolling series before the next LTS, and on to that LTS.
+		{"11.4.0", "11.5.0", ""},
+		{"11.4.0", "11.7.0", ""},
+		{"11.7.0", "11.8.0", ""},
+		{"12.3.0", "13.1.0", ""},
+		// Rolling to rolling within one stretch, skipping is fine.
+		{"12.0.0", "12.2.0", ""},
+		// Rolling past the next LTS must stop at that LTS.
+		{"11.6.0", "12.1.0", "upgrade to 11.8 first"},
+		{"12.2.0", "13.0.0", "upgrade to 12.3 first"},
+		{"11.4.0", "12.0.0", "upgrade to 11.8 first"},
+		// Downgrades, including back to a rolling series.
+		{"11.4.0", "10.11.0", "downgrade"},
+		{"12.3.0", "12.2.0", "downgrade"},
+		// Series missing from the registry.
+		{"5.7.0", "10.11.0", "unsupported source"},
+		{"11.3.0", "11.4.0", "unsupported source"},
+		{"13.1.0", "13.2.0", "unsupported target"},
 	}
 	for _, tc := range upgradeTests {
 		fv, tv := mustVersion(t, tc.from), mustVersion(t, tc.to)
 		err := eng.CheckUpgrade(fv, tv)
-		if tc.wantErr && err == nil {
-			t.Errorf("CheckUpgrade(%s → %s): expected error", tc.from, tc.to)
-		}
-		if !tc.wantErr && err != nil {
+		switch {
+		case tc.wantErr == "" && err != nil:
 			t.Errorf("CheckUpgrade(%s → %s): unexpected error: %v", tc.from, tc.to, err)
+		case tc.wantErr != "" && err == nil:
+			t.Errorf("CheckUpgrade(%s → %s): expected error containing %q", tc.from, tc.to, tc.wantErr)
+		case tc.wantErr != "" && !strings.Contains(err.Error(), tc.wantErr):
+			t.Errorf("CheckUpgrade(%s → %s) = %v, want error containing %q", tc.from, tc.to, err, tc.wantErr)
 		}
 	}
 }

@@ -263,6 +263,12 @@ the `Engine` interface isolates.
 
 ### 9.1 Series chains
 
+> **Updated in 0.12 (#321, #322):** the chains are replaced by per-engine
+> release registries (`Engine.Releases()`), each series tagged LTS or not. An
+> upgrade may move to any newer known series that skips no LTS. MariaDB lists
+> the LTS 10.11, 11.4, 11.8 (missing from the original chain) and 12.3, plus
+> the rolling 11.5–11.7, 12.0–12.2, 13.0 and 13.1. See D20 in `INSTRUCTION.md`.
+
 MySQL's `version.UpgradeSeriesChain` becomes `engine.UpgradeChain()`:
 
 - **mysql:** `8.0 → 8.4 → 9.0` (unchanged).

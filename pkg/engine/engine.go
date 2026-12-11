@@ -88,12 +88,12 @@ type Engine interface {
 	// Series maps a runtime version to its catalog/upgrade series.
 	Series(version.Version) version.Version
 
-	// UpgradeChain returns the ordered, single-hop-only series chain for this
-	// flavor.
-	UpgradeChain() []version.Version
+	// Releases returns the flavor's registry of supported GA series, oldest
+	// first, each tagged LTS or not.
+	Releases() version.Releases
 
-	// CheckUpgrade validates a version transition along the flavor's upgrade
-	// chain.
+	// CheckUpgrade validates a version transition against the flavor's
+	// registry: forward only, between known series, never skipping an LTS.
 	CheckUpgrade(from, to version.Version) error
 
 	// DefaultImage returns the default fully-qualified container image for
@@ -246,14 +246,17 @@ func MustForFlavor(f Flavor) Engine {
 }
 
 // SeriesFlavor reports which engine a release series belongs to, judged by the
-// leading version component of each engine's upgrade chain: MySQL owns 8 and 9,
-// MariaDB owns 10, 11 and 12. A series whose leading component appears in no
-// chain (e.g. a MySQL calendar release such as 26.7 before any calendar series
-// is supported) is unclaimed and returns false, so callers must not read it as
-// belonging to the other engine.
+// leading version component of the series in each engine's registry: MySQL owns
+// 8 and 9, MariaDB owns 10 to 13. Matching on the leading component rather than
+// the exact series keeps a series the registry lacks (MySQL 9.6, MariaDB 12.4)
+// with its engine, so it is reported as unsupported rather than as a flavor
+// mismatch. A series whose leading component appears in no registry (e.g. a
+// MySQL calendar release such as 26.7 before any calendar series is supported)
+// is unclaimed and returns false, so callers must not read it as belonging to
+// the other engine.
 func SeriesFlavor(series version.Version) (Flavor, bool) {
 	for _, e := range []Engine{mysqlEngine{}, mariadbEngine{}} {
-		for _, s := range e.UpgradeChain() {
+		for _, s := range e.Releases().Series() {
 			if s.Major == series.Major {
 				return e.Flavor(), true
 			}
@@ -281,8 +284,8 @@ func (mysqlEngine) Series(v version.Version) version.Version {
 	return v.Series()
 }
 
-func (mysqlEngine) UpgradeChain() []version.Version {
-	return version.UpgradeSeriesChain
+func (mysqlEngine) Releases() version.Releases {
+	return append(version.Releases(nil), version.MySQLReleases...)
 }
 
 func (mysqlEngine) CheckUpgrade(from, to version.Version) error {
@@ -393,13 +396,29 @@ func (mariadbEngine) GTID() GTIDModel                { return mariadbGTID{} }
 func (mariadbEngine) HasSuperReadOnly() bool         { return false }
 func (mariadbEngine) SupportsGroupReplication() bool { return false }
 
-// versioning — MariaDB has its own series chain (10.11 → 11.4 → 12.3)
-// and normalizes @@version strings that carry a "-MariaDB-" suffix.
+// versioning — MariaDB has its own release registry and normalizes @@version
+// strings that carry a "-MariaDB-" suffix.
 
-var mariadbUpgradeChain = []version.Version{
-	{Major: 10, Minor: 11},
-	{Major: 11, Minor: 4},
-	{Major: 12, Minor: 3},
+// mariadbReleases lists the MariaDB series this operator supports, oldest
+// first. The LTS series are 10.11, 11.4, 11.8 and 12.3; the series between them
+// are rolling releases, each fixed upstream only until the next one ships. The
+// shared rule (never skip an LTS) is stricter than MariaDB's own "upgrade from
+// any earlier version", which only documents hops between neighbouring LTS
+// series. 11.0 to 11.3 predate the rolling model and have no images, and a
+// series still in RC (such as 13.2) is left out until it is GA.
+var mariadbReleases = version.Releases{
+	{Series: version.Version{Major: 10, Minor: 11}, LTS: true},
+	{Series: version.Version{Major: 11, Minor: 4}, LTS: true},
+	{Series: version.Version{Major: 11, Minor: 5}},
+	{Series: version.Version{Major: 11, Minor: 6}},
+	{Series: version.Version{Major: 11, Minor: 7}},
+	{Series: version.Version{Major: 11, Minor: 8}, LTS: true},
+	{Series: version.Version{Major: 12, Minor: 0}},
+	{Series: version.Version{Major: 12, Minor: 1}},
+	{Series: version.Version{Major: 12, Minor: 2}},
+	{Series: version.Version{Major: 12, Minor: 3}, LTS: true},
+	{Series: version.Version{Major: 13, Minor: 0}},
+	{Series: version.Version{Major: 13, Minor: 1}},
 }
 
 func (mariadbEngine) ParseServerVersion(raw string) (version.Version, error) {
@@ -410,14 +429,12 @@ func (mariadbEngine) Series(v version.Version) version.Version {
 	return version.Version{Major: v.Major, Minor: v.Minor}
 }
 
-func (mariadbEngine) UpgradeChain() []version.Version {
-	c := make([]version.Version, len(mariadbUpgradeChain))
-	copy(c, mariadbUpgradeChain)
-	return c
+func (mariadbEngine) Releases() version.Releases {
+	return append(version.Releases(nil), mariadbReleases...)
 }
 
 func (mariadbEngine) CheckUpgrade(from, to version.Version) error {
-	return checkUpgradeChain(from, to, mariadbUpgradeChain, "MariaDB")
+	return mariadbReleases.CheckUpgrade(from, to, "MariaDB")
 }
 
 func (mariadbEngine) DefaultImage() string {
@@ -554,41 +571,4 @@ func (mariadbEngine) UpgradeBinary() string {
 
 func (mariadbEngine) ServerdCommand() string {
 	return mariadbServerdBinary
-}
-
-// --- version helpers ---
-
-// checkUpgradeChain validates a version transition along the given series chain.
-// It is the flavour-agnostic equivalent of version.CheckUpgrade (which is
-// hard-coded to the MySQL chain).
-func checkUpgradeChain(from, to version.Version, chain []version.Version, label string) error {
-	if from.Series() == to.Series() {
-		return nil
-	}
-	fromIdx := -1
-	toIdx := -1
-	for i, e := range chain {
-		if e == from.Series() {
-			fromIdx = i
-		}
-		if e == to.Series() {
-			toIdx = i
-		}
-	}
-	if fromIdx == -1 {
-		return fmt.Errorf("unsupported source %s series %d.%d", label, from.Major, from.Minor)
-	}
-	if toIdx == -1 {
-		return fmt.Errorf("unsupported target %s series %d.%d", label, to.Major, to.Minor)
-	}
-	if toIdx < fromIdx {
-		return fmt.Errorf("downgrade from %s %d.%d to %d.%d is not supported",
-			label, from.Major, from.Minor, to.Major, to.Minor)
-	}
-	if toIdx > fromIdx+1 {
-		next := chain[fromIdx+1]
-		return fmt.Errorf("cannot upgrade from %s %d.%d directly to %d.%d: upgrade to %d.%d first",
-			label, from.Major, from.Minor, to.Major, to.Minor, next.Major, next.Minor)
-	}
-	return nil
 }

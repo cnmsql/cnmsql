@@ -75,58 +75,113 @@ func (v Version) Series() Version {
 	return Version{Major: v.Major, Minor: v.Minor}
 }
 
-// UpgradeSeriesChain is the ordered set of MySQL series this operator supports
-// upgrading across. Each adjacent pair is exactly one supported hop: an upgrade
-// may move at most one entry forward, may not skip an entry (e.g. 8.0 -> 9.7
-// must pass through 8.4), and may not move backward (in-place downgrade is
-// unsupported). Extend this slice as further series are qualified.
-var UpgradeSeriesChain = []Version{
-	{Major: 8, Minor: 0},
-	{Major: 8, Minor: 4},
-	{Major: 9, Minor: 7},
+// Release is one GA server series an engine supports, and whether it is a
+// long-term support series. MySQL calls the others Innovation releases and
+// MariaDB calls them rolling releases; both reach end of life when the next
+// series ships.
+type Release struct {
+	Series Version
+	LTS    bool
 }
 
-// seriesIndex returns the position of v's series in UpgradeSeriesChain, or -1
-// when the series is not a known upgrade hop.
-func seriesIndex(v Version) int {
+// Releases is an engine's registry of supported GA series, oldest first. It is
+// an explicit list and never inferred from the version number: under MySQL
+// calendar versioning the number does not say whether a series is LTS, and
+// MariaDB only names its LTS once the year's last release is out.
+type Releases []Release
+
+// index returns the position of v's series in the registry, or -1.
+func (r Releases) index(v Version) int {
 	s := v.Series()
-	for i, entry := range UpgradeSeriesChain {
-		if entry == s {
+	for i, rel := range r {
+		if rel.Series == s {
 			return i
 		}
 	}
 	return -1
 }
 
-// CheckUpgrade validates a server-version transition from one version to
-// another along UpgradeSeriesChain. It returns nil when the transition is a
-// no-op (same series, e.g. a patch bump) or a single supported hop forward, and
-// a descriptive error otherwise: an in-place downgrade, a skipped series, or a
-// series outside the supported chain. Both the admission webhook and the
-// instance manager call this so the rule is enforced identically in both
-// places.
-func CheckUpgrade(from, to Version) error {
+// Known reports whether v's series is in the registry.
+func (r Releases) Known(v Version) bool {
+	return r.index(v) != -1
+}
+
+// Series returns the registered series, oldest first.
+func (r Releases) Series() []Version {
+	out := make([]Version, len(r))
+	for i, rel := range r {
+		out[i] = rel.Series
+	}
+	return out
+}
+
+// Validate reports whether the registry is usable by CheckUpgrade: not empty,
+// and its series strictly ascending, so each is listed once and a later entry
+// is always a newer series.
+func (r Releases) Validate() error {
+	if len(r) == 0 {
+		return fmt.Errorf("release registry is empty")
+	}
+	for i := 1; i < len(r); i++ {
+		prev, cur := r[i-1].Series, r[i].Series
+		if prev.AtLeast(cur.Major, cur.Minor, 0) {
+			return fmt.Errorf("release registry is not ascending: %d.%d is listed after %d.%d",
+				cur.Major, cur.Minor, prev.Major, prev.Minor)
+		}
+	}
+	return nil
+}
+
+// CheckUpgrade validates an in-place move from one server version to another.
+// The rule follows MySQL's upgrade paths and is applied to MariaDB as well: an
+// upgrade from series A to a newer series B is allowed if and only if no LTS
+// series lies strictly between them. Both A and B may be LTS or not. A patch
+// bump within a series is a no-op. A downgrade, or a series missing from the
+// registry on either side, is rejected; a skipped LTS is rejected with an error
+// naming the LTS to upgrade to first. label names the engine in the errors.
+func (r Releases) CheckUpgrade(from, to Version, label string) error {
 	if from.Series() == to.Series() {
 		return nil
 	}
-	fromIdx := seriesIndex(from)
-	toIdx := seriesIndex(to)
+	fromIdx := r.index(from)
+	toIdx := r.index(to)
 	if fromIdx == -1 {
-		return fmt.Errorf("unsupported source MySQL series %d.%d", from.Major, from.Minor)
+		return fmt.Errorf("unsupported source %s series %d.%d", label, from.Major, from.Minor)
 	}
 	if toIdx == -1 {
-		return fmt.Errorf("unsupported target MySQL series %d.%d", to.Major, to.Minor)
+		return fmt.Errorf("unsupported target %s series %d.%d", label, to.Major, to.Minor)
 	}
 	if toIdx < fromIdx {
-		return fmt.Errorf("downgrade from MySQL %d.%d to %d.%d is not supported",
-			from.Major, from.Minor, to.Major, to.Minor)
+		return fmt.Errorf("downgrade from %s %d.%d to %d.%d is not supported",
+			label, from.Major, from.Minor, to.Major, to.Minor)
 	}
-	if toIdx > fromIdx+1 {
-		next := UpgradeSeriesChain[fromIdx+1]
-		return fmt.Errorf("cannot upgrade from MySQL %d.%d directly to %d.%d: upgrade to %d.%d first",
-			from.Major, from.Minor, to.Major, to.Minor, next.Major, next.Minor)
+	for _, rel := range r[fromIdx+1 : toIdx] {
+		if rel.LTS {
+			return fmt.Errorf("cannot upgrade from %s %d.%d directly to %d.%d: upgrade to %d.%d first",
+				label, from.Major, from.Minor, to.Major, to.Minor, rel.Series.Major, rel.Series.Minor)
+		}
 	}
 	return nil
+}
+
+// MySQLReleases is the registry of MySQL series this operator supports. 8.0 is
+// a bugfix series, which upstream treats like an LTS: it cannot be skipped.
+// Only LTS series are listed, by policy (#321): backups, restores and replica
+// provisioning depend on XtraBackup, so a series needs GA Percona Server and
+// XtraBackup builds, and Innovation series reach end of life too quickly to be
+// worth qualifying. CheckUpgrade still implements upstream's full rule, so the
+// registry is the only thing to change if that policy ever does.
+var MySQLReleases = Releases{
+	{Series: Version{Major: 8, Minor: 0}, LTS: true},
+	{Series: Version{Major: 8, Minor: 4}, LTS: true},
+	{Series: Version{Major: 9, Minor: 7}, LTS: true},
+}
+
+// CheckUpgrade validates a MySQL server-version transition against
+// MySQLReleases. Both the admission webhook and the instance manager call it
+// (through the engine) so the rule is enforced identically in both places.
+func CheckUpgrade(from, to Version) error {
+	return MySQLReleases.CheckUpgrade(from, to, "MySQL")
 }
 
 // AtLeast reports whether the version is greater than or equal to

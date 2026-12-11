@@ -3,6 +3,8 @@
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 >
 > Updates design/024-major-version-upgrade.md (its machinery is unchanged; the supported chain it defined becomes `8.0 → 8.4 → 9.7`).
+>
+> **Updated in 0.12 (#321):** `UpgradeSeriesChain` is replaced by the release registry `version.MySQLReleases`, where each series is tagged LTS or not, and `CheckUpgrade` allows any forward move that skips no LTS. The MySQL registry still lists 8.0, 8.4 and 9.7 only, so the behaviour below is unchanged. MySQL stays LTS-only: Innovation series are out of scope (#321). The 9.x hard cut stands: 9.1–9.6 are not in the registry. MariaDB's `engine.checkUpgradeChain` is gone too; its registry is `mariadbReleases`.
 
 **Goal:** Replace the experimental MySQL 9.x innovation line with Percona Server for MySQL 9.7 LTS: new 9.7 instance images, series `9.7` as the third upgrade hop (`8.0 → 8.4 → 9.7`), and a hard cut — clusters running 9.1–9.6 are no longer upgradable in place.
 

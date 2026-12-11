@@ -6,25 +6,62 @@ distinct from upgrading the operator itself (see
 
 ## Supported transitions
 
-MySQL only supports upgrades between adjacent release series, and never a
-downgrade in place. cnmsql enforces the same chain:
+Each engine has a list of supported series, each one either a long-term
+support (LTS) series or not. cnmsql applies MySQL's
+[upgrade paths](https://dev.mysql.com/doc/refman/8.4/en/upgrade-paths.html) to
+both engines:
 
-```
-8.0  →  8.4  →  9.7
-```
+> An upgrade from series A to a newer series B is allowed if and only if no LTS
+> series lies between A and B.
 
-- You must move **one series at a time**. `8.0 → 9.7` directly is rejected; go
-  `8.0 → 8.4`, then `8.4 → 9.7`.
+A and B can each be an LTS or not. In practice:
+
+| Path | MariaDB example | Allowed |
+|------|-----------------|---------|
+| Within a series | `11.8.3 → 11.8.5` | yes |
+| LTS to the next LTS | `11.4 → 11.8` | yes |
+| LTS to a non-LTS series before the next LTS | `11.8 → 12.1` | yes |
+| Non-LTS to non-LTS in the same stretch | `12.0 → 12.2` | yes, skipping is fine |
+| Non-LTS to the next LTS | `12.2 → 12.3` | yes |
+| Past the next LTS | `11.4 → 12.3`, `12.2 → 13.0` | **no**: upgrade to `11.8` (or `12.3`) first |
+| Downgrade | `12.3 → 12.2` | **no** |
+
+The supported series are:
+
+| Engine | LTS | Not LTS |
+|--------|-----|---------|
+| MySQL | `8.0`, `8.4`, `9.7` | not supported |
+| MariaDB | `10.11`, `11.4`, `11.8`, `12.3` | `11.5`–`11.7`, `12.0`–`12.2`, `13.0`, `13.1` |
+
+So on MySQL the rule still reads as one series at a time
+(`8.0 → 8.4 → 9.7`). cnmsql supports MySQL LTS series only. Backups, restores
+and new replicas depend on Percona XtraBackup, so an Innovation series would
+need GA Percona Server and XtraBackup builds, for a series that reaches end of
+life after about a quarter.
+
+MariaDB itself allows upgrading from any earlier version, but only documents
+hops between neighbouring LTS series, so cnmsql keeps the stricter rule. A
+`11.4` cluster needs two upgrades to reach `12.3`: `11.4 → 11.8`, then
+`11.8 → 12.3`.
+
+A non-LTS series only gets fixes until the next series ships, which is about a
+quarter. A cluster left on one stops receiving fixes soon after. Clusters that
+want long-term stability should stay on LTS series.
+
 - **Patch upgrades within a series** (e.g. `8.0.36 → 8.0.40`) are unrestricted.
+- **A series cnmsql does not list is rejected** as an upgrade source or target,
+  including one released after the operator version you run. Upgrade the
+  operator first.
 - **Downgrades are not supported.** Once a server starts on the new series it
   upgrades its data dictionary, which is irreversible. The only way back is to
   restore a backup taken before the upgrade (see [Rollback](#rollback)).
 
-The supported chain lives in `UpgradeSeriesChain`
-(`pkg/management/mysql/version/version.go`) and is enforced in three places:
+The series lists live in `version.MySQLReleases`
+(`pkg/management/mysql/version/version.go`) and `mariadbReleases`
+(`pkg/engine/engine.go`). The rule is enforced in three places:
 
 1. **Admission**: `Cluster.ValidateUpdate` rejects a downgrade, a skipped
-   series, or a series change expressed through `imageName` instead of a catalog.
+   LTS, or a series change expressed through `imageName` instead of a catalog.
 2. **The operator, before rolling**: it runs the new image in a probe Pod and
    checks the server version it reports against the current one and against
    the series the catalog entry names. This catches what admission cannot see:
@@ -158,17 +195,18 @@ After 9.7, MySQL numbers releases by date as `YY.M.P`: 26.7.0 (July 2026) is
 the first. `YY.M` is the series and `P` the patch, so the upgrade rules above
 apply unchanged: one series at a time, patches within a series unrestricted.
 
-The number no longer says whether a release is LTS or Innovation. 26.7 is an
-Innovation release and is not supported. cnmsql adds the first calendar LTS
-series after 9.7 in the chain once Oracle announces it and Percona ships Percona
-Server and XtraBackup for it. Until then, a Cluster on a 26.x series has no
-supported upgrade path in or out, and cannot take physical backups or add
-replicas, because XtraBackup does not copy servers newer than itself.
+The number no longer says whether a release is LTS or Innovation, so cnmsql
+never infers it: each series is added to the list by hand, tagged LTS or not.
+Like every MySQL series, a calendar series is supported only if it is LTS, and
+only once Percona ships Percona Server and XtraBackup for it as GA. 26.7 is an
+Innovation release, so it is not supported. A Cluster on an unsupported series
+has no supported upgrade path in or out, and cannot take physical backups or
+add replicas, because XtraBackup does not copy servers newer than itself.
 
 ## Troubleshooting
 
 - **The update is rejected on apply.** Admission refused the transition. Check the
-  message: a skipped series (`upgrade to 8.4 first`), a downgrade, a legacy
+  message: a skipped LTS (`upgrade to 8.4 first`), a downgrade, a legacy
   9.x innovation source (`unsupported source MySQL series`, see
   [Legacy 9.x innovation clusters](#legacy-9x-innovation-clusters)), or a series
   change via `imageName` (use `imageCatalogRef` instead).

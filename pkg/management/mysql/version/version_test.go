@@ -16,7 +16,10 @@ limitations under the License.
 
 package version
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestParse(t *testing.T) {
 	cases := []struct {
@@ -146,6 +149,80 @@ func TestCheckUpgrade(t *testing.T) {
 		if !tc.wantErr && err != nil {
 			t.Errorf("CheckUpgrade(%s -> %s): unexpected error: %v", tc.from, tc.to, err)
 		}
+	}
+}
+
+// TestReleasesCheckUpgrade encodes MySQL's upgrade paths table
+// (https://dev.mysql.com/doc/refman/8.4/en/upgrade-paths.html) against a
+// registry that includes the Innovation series, so the rule is checked on the
+// shape upstream documents even while MySQLReleases lists only LTS series.
+func TestReleasesCheckUpgrade(t *testing.T) {
+	v := func(major, minor int) Version { return Version{Major: major, Minor: minor} }
+	r := Releases{
+		{Series: v(5, 7), LTS: true},
+		{Series: v(8, 0), LTS: true},
+		{Series: v(8, 1)},
+		{Series: v(8, 2)},
+		{Series: v(8, 3)},
+		{Series: v(8, 4), LTS: true},
+		{Series: v(9, 0)},
+		{Series: v(9, 2)},
+		{Series: v(9, 7), LTS: true},
+		{Series: v(26, 7)},
+	}
+	cases := []struct {
+		from, to string
+		wantErr  string // substring; empty when the upgrade is allowed
+	}{
+		{"8.4.0", "8.4.4", ""},                         // within an LTS series
+		{"8.0.37", "8.4.2", ""},                        // LTS to the next LTS
+		{"8.4.0", "9.2.0", ""},                         // LTS to an Innovation before the next LTS
+		{"8.1.0", "8.3.0", ""},                         // Innovation to Innovation, same stretch
+		{"8.3.0", "8.4.0", ""},                         // Innovation to the next LTS
+		{"8.0.40", "8.3.0", ""},                        // LTS to the last Innovation of its stretch
+		{"9.7.1", "26.7.0", ""},                        // LTS to the first calendar Innovation
+		{"8.3.0", "9.0.0", "upgrade to 8.4 first"},     // Innovation past the next LTS
+		{"5.7.44", "8.4.0", "upgrade to 8.0 first"},    // skips an LTS
+		{"8.1.0", "9.7.0", "upgrade to 8.4 first"},     // names the first LTS skipped
+		{"8.4.0", "26.7.0", "upgrade to 9.7 first"},    // skips 9.7 into calendar versions
+		{"9.2.0", "9.0.0", "downgrade"},                // downgrade within a stretch
+		{"8.4.0", "8.3.0", "downgrade"},                // downgrade to an Innovation
+		{"9.2.0", "9.3.0", "unsupported target MySQL"}, // not in the registry
+		{"9.3.0", "9.7.0", "unsupported source MySQL"}, // not in the registry
+	}
+	for _, tc := range cases {
+		from, err := Parse(tc.from)
+		if err != nil {
+			t.Fatal(err)
+		}
+		to, err := Parse(tc.to)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = r.CheckUpgrade(from, to, "MySQL")
+		switch {
+		case tc.wantErr == "" && err != nil:
+			t.Errorf("CheckUpgrade(%s -> %s): unexpected error: %v", tc.from, tc.to, err)
+		case tc.wantErr != "" && err == nil:
+			t.Errorf("CheckUpgrade(%s -> %s): expected error containing %q", tc.from, tc.to, tc.wantErr)
+		case tc.wantErr != "" && !strings.Contains(err.Error(), tc.wantErr):
+			t.Errorf("CheckUpgrade(%s -> %s) = %v, want error containing %q", tc.from, tc.to, err, tc.wantErr)
+		}
+	}
+}
+
+// TestMySQLReleasesOrdered guards the registry invariant CheckUpgrade relies on:
+// series strictly ascending, each listed once.
+func TestMySQLReleasesOrdered(t *testing.T) {
+	if err := MySQLReleases.Validate(); err != nil {
+		t.Error(err)
+	}
+	unordered := Releases{{Series: Version{Major: 8, Minor: 4}}, {Series: Version{Major: 8, Minor: 0}}}
+	if unordered.Validate() == nil {
+		t.Error("Validate accepted a registry out of order")
+	}
+	if (Releases{}).Validate() == nil {
+		t.Error("Validate accepted an empty registry")
 	}
 }
 

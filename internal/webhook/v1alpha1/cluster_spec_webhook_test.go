@@ -57,6 +57,11 @@ func TestClusterSpecValidator(t *testing.T) {
 		c.SetDefaults()
 		return c
 	}
+	mariadbCluster := func(series string) *mysqlv1alpha1.Cluster {
+		c := catalogCluster(series)
+		c.Spec.Flavor = mysqlv1alpha1.FlavorMariaDB
+		return c
+	}
 	mustRaw := func(c *mysqlv1alpha1.Cluster) []byte {
 		b, err := json.Marshal(c)
 		if err != nil {
@@ -184,7 +189,7 @@ func TestClusterSpecValidator(t *testing.T) {
 			allowed: true,
 		},
 		{
-			name: "mysql cannot use a MariaDB series outside its chain",
+			name: "mysql cannot use a MariaDB LTS series",
 			op:   admissionv1.Create,
 			new: func() *mysqlv1alpha1.Cluster {
 				c := catalogCluster("11.8")
@@ -199,6 +204,51 @@ func TestClusterSpecValidator(t *testing.T) {
 			new: func() *mysqlv1alpha1.Cluster {
 				c := catalogCluster("9.6")
 				c.Spec.Flavor = mysqlv1alpha1.FlavorMariaDB
+				return c
+			}(),
+			allowed: false,
+		},
+		{
+			name:    "mariadb: 11.4 to 11.8 LTS is allowed",
+			op:      admissionv1.Update,
+			old:     mariadbCluster("11.4"),
+			new:     mariadbCluster("11.8"),
+			allowed: true,
+		},
+		{
+			// #322: 11.8 LTS sits between them and cannot be skipped.
+			name:    "mariadb: 11.4 straight to 12.3 is rejected",
+			op:      admissionv1.Update,
+			old:     mariadbCluster("11.4"),
+			new:     mariadbCluster("12.3"),
+			allowed: false,
+		},
+		{
+			name:    "mariadb: LTS to a rolling series before the next LTS is allowed",
+			op:      admissionv1.Update,
+			old:     mariadbCluster("11.8"),
+			new:     mariadbCluster("12.2"),
+			allowed: true,
+		},
+		{
+			name:    "mariadb: rolling series past the next LTS is rejected",
+			op:      admissionv1.Update,
+			old:     mariadbCluster("12.2"),
+			new:     mariadbCluster("13.1"),
+			allowed: false,
+		},
+		{
+			name:    "mariadb: a rolling series can be created",
+			op:      admissionv1.Create,
+			new:     mariadbCluster("13.1"),
+			allowed: true,
+		},
+		{
+			name: "mysql cannot use a MariaDB rolling series",
+			op:   admissionv1.Create,
+			new: func() *mysqlv1alpha1.Cluster {
+				c := catalogCluster("13.1")
+				c.Spec.Flavor = mysqlv1alpha1.FlavorMySQL
 				return c
 			}(),
 			allowed: false,

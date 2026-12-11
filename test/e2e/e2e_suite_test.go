@@ -247,12 +247,14 @@ func neededInstanceVersions() []string {
 	return out
 }
 
-// mariadbUpgradeSeries are the adjacent MariaDB series the dedicated
-// mariadb-major-upgrade job rolls through, oldest-first — the same series the
-// admission guard (mariadb_upgrade_test.go) validates hops across. Co-loaded into
-// the single Kind cluster so it can perform a real in-place series upgrade without
-// each Pod pulling from the registry mid-roll.
-var mariadbUpgradeSeries = []string{"10.11", "11.4", "12.3"}
+// mariadbUpgradeSeries are the MariaDB series the dedicated mariadb-major-upgrade
+// job rolls through, oldest-first: every LTS, with one rolling series between
+// two LTS (12.2) so a hop into and out of a non-LTS series is exercised, and the
+// newest rolling series last. Each step is a hop the admission guard allows
+// (no LTS skipped). Co-loaded into the single Kind cluster so it can perform a
+// real in-place series upgrade without each Pod pulling from the registry
+// mid-roll.
+var mariadbUpgradeSeries = []string{"10.11", "11.4", "11.8", "12.2", "12.3", "13.1"}
 
 // neededMariaDBImages is the deduplicated set of MariaDB instance images the
 // suite loads when E2E_MARIADB_VERSION is set: the sample series, plus — in the
