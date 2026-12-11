@@ -13826,11 +13826,11 @@ spec:
         - --metrics-bind-address=:8443
         - --leader-elect
         - --health-probe-bind-address=:8081
-        - --operator-image=ghcr.io/cnmsql/cnmsql:0.10.1
+        - --operator-image=ghcr.io/cnmsql/cnmsql:0.11.0
         - --webhook-cert-path=/tmp/k8s-webhook-server/serving-certs
         command:
         - /manager
-        image: ghcr.io/cnmsql/cnmsql:0.10.1
+        image: ghcr.io/cnmsql/cnmsql:0.11.0
         livenessProbe:
           httpGet:
             path: /healthz
