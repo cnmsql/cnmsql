@@ -17,22 +17,22 @@ limitations under the License.
 package pooler
 
 import (
+	"bufio"
 	"fmt"
-	"net"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
-	"time"
 
 	"github.com/cnmsql/cnmsql/api/v1alpha1"
 )
 
-// mainDialTimeout bounds the readiness dial to ProxySQL's main listener.
-const mainDialTimeout = time.Second
-
 // health is the state behind the pod's probes and the operator's /applied
 // read. It is safe for concurrent use.
 type health struct {
-	mainAddr string
+	// mainListening reports whether ProxySQL's main listener is open.
+	mainListening func() bool
 
 	mu             sync.Mutex
 	childRunning   bool
@@ -42,8 +42,35 @@ type health struct {
 	unsupported    string
 }
 
-func newHealth(mainAddr string) *health {
-	return &health{mainAddr: mainAddr}
+func newHealth(mainListening func() bool) *health {
+	return &health{mainListening: mainListening}
+}
+
+// listeningOn reports whether a TCP socket listens on port, read from the
+// tcp and tcp6 tables under procNet (/proc/net in a pod). It replaces a
+// connect to the port: ProxySQL logs every connection that closes before
+// the handshake as "Closing unhealthy client connection", which a 2-second
+// readiness probe turned into constant warnings.
+func listeningOn(procNet string, port int) bool {
+	want := fmt.Sprintf(":%04X", port)
+	for _, name := range []string{"tcp", "tcp6"} {
+		f, err := os.Open(filepath.Join(procNet, name))
+		if err != nil {
+			continue
+		}
+		sc := bufio.NewScanner(f)
+		sc.Scan() // header
+		for sc.Scan() {
+			// sl local_address rem_address st ...; st 0A is LISTEN.
+			fields := strings.Fields(sc.Text())
+			if len(fields) > 3 && strings.HasSuffix(fields[1], want) && fields[3] == "0A" {
+				_ = f.Close()
+				return true
+			}
+		}
+		_ = f.Close()
+	}
+	return false
 }
 
 func (h *health) setChildRunning(running bool) {
@@ -97,7 +124,7 @@ func (h *health) usersSynced() bool {
 }
 
 // handler serves /healthz (the ProxySQL child runs), /readyz (routing and
-// users applied once, a supported version, and the main listener answers) and
+// users applied once, a supported version, and the main listener is open) and
 // /applied (the last applied routing hash).
 func (h *health) handler() http.Handler {
 	mux := http.NewServeMux()
@@ -126,12 +153,10 @@ func (h *health) handler() http.Handler {
 			http.Error(w, "users not synced yet", http.StatusServiceUnavailable)
 			return
 		}
-		conn, err := net.DialTimeout("tcp", h.mainAddr, mainDialTimeout)
-		if err != nil {
-			http.Error(w, "proxysql main listener not answering", http.StatusServiceUnavailable)
+		if !h.mainListening() {
+			http.Error(w, "proxysql main listener not open", http.StatusServiceUnavailable)
 			return
 		}
-		_ = conn.Close()
 		_, _ = fmt.Fprintln(w, "ok")
 	})
 	mux.HandleFunc("GET /applied", func(w http.ResponseWriter, _ *http.Request) {

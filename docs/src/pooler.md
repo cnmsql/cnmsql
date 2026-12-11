@@ -253,6 +253,16 @@ are rejected by the webhook. The operator owns `mysql-interfaces`,
 `mysql-ssl_p2s_cert`, `mysql-ssl_p2s_key`, `mysql-monitor_enabled`,
 `mysql-monitor_username` and `mysql-monitor_password`.
 
+The manager also changes a few ProxySQL defaults in `proxysql.cnf`. You can
+override them through `spec.proxysql.parameters`:
+
+| Variable | cnmsql default | ProxySQL default | Why |
+|---|---|---|---|
+| `mysql-connect_timeout_server_max` | `10000` | `10000` | Holds queries through a switchover. |
+| `mysql-monitor_local_dns_cache_ttl` | `10000` | `300000` | A restarted instance keeps its Service name but gets a new address. With the ProxySQL defaults, a pooler pod could keep dialling the old address for up to five minutes after a rolling restart. |
+| `mysql-monitor_local_dns_cache_refresh_interval` | `1000` | `60000` | Same as above. |
+| `mysql-hostgroup_manager_verbose` | `0` | `1` | ProxySQL otherwise logs every server table each time routing is loaded. |
+
 A parameter you remove from the list keeps its current runtime value until the
 pooler pods restart. To go back to a default immediately, set it to that value
 explicitly.

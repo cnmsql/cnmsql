@@ -47,6 +47,9 @@ func TestRenderConfigNeverExposesAdmin(t *testing.T) {
 		`monitor_username="cnmsql_pooler_monitor"`,
 		`monitor_password="monpw"`,
 		`connect_timeout_server_max=10000`,
+		`monitor_local_dns_cache_ttl=10000`,
+		`monitor_local_dns_cache_refresh_interval=1000`,
+		`hostgroup_manager_verbose=0`,
 	} {
 		if !strings.Contains(cfg, want) {
 			t.Errorf("config lacks %s:\n%s", want, cfg)

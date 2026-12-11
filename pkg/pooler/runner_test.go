@@ -116,3 +116,31 @@ func TestReloadTLSOnRotation(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRepeatedErrorLogsChangesOnly(t *testing.T) {
+	var e repeatedError
+	noPrimary := errors.New("no ONLINE instance to read users from")
+	if e.recovered() {
+		t.Fatal("recovered before any failure")
+	}
+	if !e.failed(noPrimary) {
+		t.Fatal("first failure not logged")
+	}
+	for range 3 {
+		if e.failed(errors.New("no ONLINE instance to read users from")) {
+			t.Fatal("repeated failure logged again")
+		}
+	}
+	if !e.failed(errors.New("connection refused")) {
+		t.Fatal("a different failure was not logged")
+	}
+	if !e.recovered() {
+		t.Fatal("recovery not reported")
+	}
+	if e.recovered() {
+		t.Fatal("recovery reported twice")
+	}
+	if !e.failed(noPrimary) {
+		t.Fatal("failure after a recovery not logged")
+	}
+}
