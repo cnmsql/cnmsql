@@ -91,7 +91,7 @@ All resources live under `mysql.cnmsql.co/v1alpha1`. The [API reference](https:/
 
 ## How It Compares
 
-cnmsql covers MySQL and MariaDB behind one API, runs async failover itself without an orchestrator sidecar, and backs up through XtraBackup, CSI volume snapshots or logical dumps, with point-in-time recovery from the first two. It has no Galera support and no sharding, and its API is still `v1alpha1`. [Comparison with other operators](https://cnmsql.co/comparison) sets it side by side with the Percona Operator for MySQL, Oracle's MySQL Operator, mariadb-operator and MOCO, and says when one of those is the better fit.
+cnmsql covers MySQL and MariaDB behind one API, runs async failover itself without an orchestrator sidecar, and backs up through XtraBackup, CSI volume snapshots or logical dumps, with point-in-time recovery from the first two. It has no Galera support and no sharding, and its API is still `v1alpha1`, although breaking changes only ship with an easy migration path. [Comparison with other operators](https://cnmsql.co/comparison) sets it side by side with the Percona Operator for MySQL, Oracle's MySQL Operator, mariadb-operator and MOCO, and says when one of those is the better fit.
 
 ## Documentation
 
