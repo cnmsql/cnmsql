@@ -56,8 +56,7 @@ as the base for point-in-time recovery.
   [Vitess](https://vitess.io), which solves a different problem.
 - **You want vendor support** for the operator: Percona, Oracle and MariaDB
   offer commercial support for their own operators.
-- **You need a formally stable API today.** cnmsql is at `v1alpha1` and has a
-  single maintainer. The project avoids breaking changes: when one can't be
+- **You need a formally stable API today.** cnmsql is at `v1alpha1` even though the project avoids breaking changes: when one can't be
   avoided, it ships with an easy migration path. Still, read the release notes
   and the [operator upgrade guide](./operator-upgrades.md) before upgrading.
 
