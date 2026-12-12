@@ -20,6 +20,11 @@ const sidebars = {
     },
     {
       type: 'doc',
+      id: 'comparison',
+      label: 'Comparison with Other Operators',
+    },
+    {
+      type: 'doc',
       id: 'cluster-lifecycle',
       label: 'Cluster Lifecycle',
     },
