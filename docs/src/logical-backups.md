@@ -390,6 +390,16 @@ To move `shop` from 8.0 to 9.7:
 Writes made to `shop` after the dump are not in `shop-97`. Stop them, or plan to
 replay them, before you switch.
 
+On MariaDB, two 13.1 changes matter when moving across series:
+
+- `utf8` now means `utf8mb4`. Dumps write the resolved character set
+  (`utf8mb3`), so existing columns keep it after a move into 13.1, with the same
+  index length limits. New tables your application creates with `utf8` on 13.1
+  get `utf8mb4`.
+- `mariadb-dump` writes `DEFAULT` for generated columns instead of their values.
+  Dumps from either side load into 12.3 and 13.1 alike, and the values are
+  computed again on load.
+
 ## Restoring into a running cluster
 
 A `LogicalRestore` loads selected databases from a dump into a running

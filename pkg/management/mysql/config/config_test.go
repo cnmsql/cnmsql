@@ -709,6 +709,22 @@ func TestGTIDDomainIDIsDenied(t *testing.T) {
 	}
 }
 
+// MariaDB 13's archived redo log format breaks mariadb-backup, and enabling
+// it cannot be undone by removing the option (#186).
+func TestInnoDBLogArchiveIsDenied(t *testing.T) {
+	t.Parallel()
+	for _, key := range []string{
+		"innodb_log_archive", "innodb-log-archive", "innodb_log_archive_start", "loose_innodb_log_archive",
+	} {
+		if !IsDeniedKey(key) {
+			t.Errorf("%s must be denied", key)
+		}
+	}
+	if err := ValidateUserParameters(map[string]string{"innodb_log_archive": "ON"}); err == nil {
+		t.Error("ValidateUserParameters accepted innodb_log_archive=ON")
+	}
+}
+
 // The advisory's (GHSA-39hw) PoC: one allowed key whose value carries more
 // my.cnf lines. Values are written verbatim, so line breaks must be refused.
 func TestRenderRejectsLineBreaksInValues(t *testing.T) {
