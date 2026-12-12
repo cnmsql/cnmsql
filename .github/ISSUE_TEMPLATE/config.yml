@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
+  - name: Question or help
+    url: https://github.com/cnmsql/cnmsql/discussions/categories/q-a
+    about: Ask how to use or run CNMSQL in GitHub Discussions.
   - name: Documentation
     url: https://cnmsql.co
     about: Guides, API reference, and runbooks.

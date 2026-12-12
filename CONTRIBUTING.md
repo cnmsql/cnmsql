@@ -5,6 +5,7 @@ Thanks for taking the time to contribute. CNMSQL is a Kubernetes operator for Pe
 ## Before you start
 
 - Read the [Code of Conduct](CODE_OF_CONDUCT.md). It applies to every space connected to the project.
+- Ask questions in the [Q&A discussions](https://github.com/cnmsql/cnmsql/discussions/categories/q-a), not in issues. Issues are for bugs and feature requests.
 - Search the [issue tracker](https://github.com/cnmsql/cnmsql/issues) before opening something new. Someone may already be on it.
 - For anything large, open an issue first and agree on the approach before you write code. It saves rework on both sides.
 
