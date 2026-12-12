@@ -111,6 +111,10 @@ cnmsql covers MySQL and MariaDB behind one API, runs async failover itself witho
 - [Operations runbooks](https://cnmsql.co/operations)
 - [Troubleshooting](https://cnmsql.co/troubleshooting)
 
+## Community
+
+Questions, ideas, and setups you want to share go in [GitHub Discussions](https://github.com/cnmsql/cnmsql/discussions). Use [issues](https://github.com/cnmsql/cnmsql/issues) for bugs and feature requests. If you run CNMSQL, add yourself to [ADOPTERS.md](ADOPTERS.md).
+
 ## Development
 
 Built with [Kubebuilder](https://book.kubebuilder.io). To run a locally built operator in Kind, build and load the image, then deploy it with `make deploy IMG=<image>`. Common targets:
