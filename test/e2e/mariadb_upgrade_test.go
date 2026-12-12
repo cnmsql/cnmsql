@@ -21,7 +21,7 @@ var _ = Describe("MariaDB major-version upgrade admission", Ordered, Label("feat
 		deleteManifest("mdb-upgrade-catalog", mariadbUpgradeCatalogManifest("mdb-upgrade-catalog", testNamespace))
 	})
 
-	It("rejects a skipped series and allows a single hop", func() {
+	It("rejects a skipped LTS and allows a hop to the next LTS", func() {
 		By("creating a MariaDB cluster pinned to series 10.11")
 		applyManifest(cluster, mariadbCatalogClusterManifest(cluster, testNamespace, "10.11"))
 		DeferCleanup(func() { deleteCluster(cluster) })
@@ -29,17 +29,23 @@ var _ = Describe("MariaDB major-version upgrade admission", Ordered, Label("feat
 		By("rejecting a skip straight to 12.3")
 		expectApplyRejected(cluster, mariadbCatalogClusterManifest(cluster, testNamespace, "12.3"), "11.4")
 
-		By("allowing the adjacent hop to 11.4")
+		By("allowing the hop to the next LTS, 11.4")
 		applyManifest(cluster, mariadbCatalogClusterManifest(cluster, testNamespace, "11.4"))
 
-		By("allowing the next hop to 12.3")
-		applyManifest(cluster, mariadbCatalogClusterManifest(cluster, testNamespace, "12.3"))
+		By("rejecting 11.4 straight to 12.3, which skips the 11.8 LTS")
+		expectApplyRejected(cluster, mariadbCatalogClusterManifest(cluster, testNamespace, "12.3"), "11.8")
 
-		By("allowing the final hop to 12.3")
+		By("allowing the hop to the next LTS, 11.8")
+		applyManifest(cluster, mariadbCatalogClusterManifest(cluster, testNamespace, "11.8"))
+
+		By("allowing a hop to the rolling series 12.2")
+		applyManifest(cluster, mariadbCatalogClusterManifest(cluster, testNamespace, "12.2"))
+
+		By("allowing the hop on to the 12.3 LTS")
 		applyManifest(cluster, mariadbCatalogClusterManifest(cluster, testNamespace, "12.3"))
 
 		By("rejecting a downgrade from 12.3")
-		expectApplyRejected(cluster, mariadbCatalogClusterManifest(cluster, testNamespace, "11.4"), "downgrade")
+		expectApplyRejected(cluster, mariadbCatalogClusterManifest(cluster, testNamespace, "11.8"), "downgrade")
 	})
 
 	It("rejects a cluster that sets both imageName and imageCatalogRef on create", func() {
@@ -99,9 +105,13 @@ spec:
       image: %s
     - series: "11.4"
       image: %s
+    - series: "11.8"
+      image: %s
+    - series: "12.2"
+      image: %s
     - series: "12.3"
       image: %s
-`, name, ns, mariadbImage, mariadbImage, mariadbImage)
+`, name, ns, mariadbImage, mariadbImage, mariadbImage, mariadbImage, mariadbImage)
 }
 
 func mariadbCatalogClusterManifest(name, ns, series string) string {

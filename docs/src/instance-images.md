@@ -32,8 +32,12 @@ The current version matrix is:
 | 8.4 | `debian:bookworm-slim` | `ps-84-lts` | `pxb-84-lts` | LTS line. |
 | 9.7 | `debian:bookworm-slim` | `ps-97-lts` | `pxb-97-lts` | LTS line. |
 
-cnmsql supports LTS series only (plus 8.0 while Percona still publishes it).
-The earlier `9.x` images tracked the 9.x innovation line. They are frozen at
+On MySQL, cnmsql supports LTS series only (plus 8.0 while Percona still
+publishes it). Innovation series are not supported: each would need GA
+builds of both Percona Server and Percona XtraBackup, and would reach end of
+life after about a quarter. MariaDB also has images for
+its rolling (non-LTS) series, `11.5`–`11.7`, `12.0`–`12.2`, `13.0` and `13.1`;
+see [MariaDB Flavor](mariadb.md). The earlier `9.x` images tracked the 9.x innovation line. They are frozen at
 their last 9.6 build and no longer rebuilt; see
 [Legacy 9.x innovation clusters](major-version-upgrade.md#legacy-9x-innovation-clusters).
 
@@ -216,8 +220,8 @@ as the Cluster. This keeps XtraBackup version-aligned with the server version
 and avoids moving backup payloads through the controller-manager process.
 
 When restoring, choose an image compatible with the source backup. Cross-major
-restore is not supported. In-place **major** upgrades follow the supported series
-chain (`8.0 → 8.4 → 9.7`); see [MySQL Version Upgrades](major-version-upgrade.md).
+restore is not supported. In-place **major** upgrades may not skip an LTS series
+(`8.0 → 8.4 → 9.7` on MySQL); see [MySQL Version Upgrades](major-version-upgrade.md).
 
 ## Known limits
 

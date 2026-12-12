@@ -78,6 +78,9 @@ func TestSeriesFlavor(t *testing.T) {
 		{series: "10.11", wantFlavor: FlavorMariaDB, wantOK: true},
 		{series: "11.8", wantFlavor: FlavorMariaDB, wantOK: true},
 		{series: "12.3", wantFlavor: FlavorMariaDB, wantOK: true},
+		{series: "13.1", wantFlavor: FlavorMariaDB, wantOK: true},
+		// A MariaDB series missing from the registry still belongs to MariaDB.
+		{series: "13.2", wantFlavor: FlavorMariaDB, wantOK: true},
 		// MySQL calendar versions (YY.M) are unclaimed until a calendar series
 		// joins the chain; they must not be read as MariaDB.
 		{series: "26.7", wantOK: false},

@@ -464,12 +464,13 @@ func (cluster *Cluster) ValidateUpdate(old *Cluster) field.ErrorList {
 	return allErrs
 }
 
-// validateSeriesUpgrade guards MySQL server major-version transitions: a series
-// change must be expressed through imageCatalogRef (not imageName), and must be
-// a single supported hop forward along the upgrade chain — no skips, no
-// downgrades. It is best-effort at admission: a series that cannot be determined
-// from the spec (e.g. a digest-pinned imageName) is left to the instance-manager
-// guard, which knows the actual running server version.
+// validateSeriesUpgrade guards server major-version transitions: a series change
+// must be expressed through imageCatalogRef (not imageName), and must move
+// forward between series the engine's release registry knows, without skipping
+// an LTS series. Downgrades are rejected. It is best-effort at admission: a
+// series that cannot be determined from the spec (e.g. a digest-pinned
+// imageName) is left to the instance-manager guard, which knows the actual
+// running server version.
 func (cluster *Cluster) validateSeriesUpgrade(old *Cluster) field.ErrorList {
 	var allErrs field.ErrorList
 
@@ -801,8 +802,8 @@ func (spec *ClusterSpec) validateReplication(path *field.Path) field.ErrorList {
 
 // validateFlavor checks cross-field flavor constraints: a MariaDB flavor cannot
 // target a MySQL series, and a MySQL flavor cannot target a MariaDB series.
-// Which engine owns a series comes from the engine upgrade chains
-// (engine.SeriesFlavor); a series neither chain claims, such as a MySQL calendar
+// Which engine owns a series comes from the engine release registries
+// (engine.SeriesFlavor); a series neither registry claims, such as a MySQL calendar
 // release (26.7), is not a flavor mismatch.
 func (spec *ClusterSpec) validateFlavor(path *field.Path) field.ErrorList {
 	var allErrs field.ErrorList

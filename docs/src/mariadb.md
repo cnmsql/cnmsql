@@ -64,7 +64,16 @@ The supported series, in upgrade order, are:
 |--------|-------|
 | 10.11  | LTS. |
 | 11.4   | LTS. Default image when none is specified. |
-| 12.3   | Newest supported series. |
+| 11.5, 11.6, 11.7 | Rolling, end of life. |
+| 11.8   | LTS. |
+| 12.0, 12.1, 12.2 | Rolling, end of life. |
+| 12.3   | LTS, newest LTS. |
+| 13.0   | Rolling, end of life. |
+| 13.1   | Rolling, newest series. |
+
+A rolling (non-LTS) series only gets fixes from MariaDB until the next series
+ships, so every rolling series but the newest is frozen at its last release.
+Run one if you need a feature it brings, and plan to move on to the next LTS.
 
 Select an image the same way you do for MySQL, either directly in
 `spec.imageName` or through an `ImageCatalog`. An `ImageCatalog` entry can carry
@@ -222,19 +231,24 @@ For the full recovery architecture, RPO/RTO model, and target options, see
 
 ## Major version upgrades
 
-MariaDB has its own single-hop upgrade chain:
+In-place major upgrades may move to any newer series, as long as they do not
+skip an LTS. The LTS series are:
 
 ```text
-10.11 → 11.4 → 12.3
+10.11 → 11.4 → 11.8 → 12.3
 ```
 
-In-place major upgrades follow this chain one hop at a time, the same way MySQL
-upgrades follow `8.0 → 8.4 → 9.7`. You cannot skip a series, and you cannot
-cross flavors. The mechanics and rollout behavior are covered in
-[MySQL Version Upgrades](major-version-upgrade.md), which applies to both engines
-with each following its own chain.
+So `11.4 → 11.7`, `11.8 → 12.2` and `12.2 → 12.3` are allowed, while
+`11.4 → 12.3` must go through `11.8` and `12.2 → 13.1` must go through `12.3`.
+You cannot cross flavors. The rule, the mechanics and the rollout behavior are
+covered in [MySQL Version Upgrades](major-version-upgrade.md), which applies to
+both engines.
 
-To skip a series or go back to an older one, move the data with a
+Before 0.12, cnmsql allowed `11.4 → 12.3` in one step, which skips the 11.8 LTS.
+That is now rejected with `upgrade to 11.8 first`. Clusters already on 12.3 are
+not affected.
+
+To skip an LTS or go back to an older series, move the data with a
 [logical backup](logical-backups.md#moving-to-another-server-series): dump the
 cluster with `mariadb-dump`, then import it into a new cluster on the target
 series. A dump only loads into the flavor it was taken on, so this does not move
@@ -259,7 +273,8 @@ real MariaDB instances:
 - Storage volume resize and behavior under storage pressure.
 - Horizontal and vertical autoscaling.
 - In-place instance-manager upgrades.
-- Major-version upgrade rollout across the series chain.
+- Major-version upgrade rollout across every LTS series and through one rolling
+  series (`10.11 → 11.4 → 11.8 → 12.2 → 12.3 → 13.1`).
 - Admission webhook guards for flavor and version constraints.
 
 The suite mirrors the MySQL feature coverage rather than re-running every MySQL
