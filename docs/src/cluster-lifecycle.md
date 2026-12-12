@@ -251,6 +251,11 @@ interface, for example `server_id`, `gtid_mode`, `read_only`, `log_bin`,
 `require_secure_transport` is allowed: whether clients must use TLS is your
 choice.
 
+On MariaDB 13.0 and later, `innodb_log_archive` and `innodb_log_archive_start`
+are denied too. The archived redo log format they enable cannot be read by
+`mariadb-backup`, so physical backups, new replicas and point-in-time recovery
+would all fail, and the format stays on even after the option is removed.
+
 A deprecated key is accepted, and the operator emits a `DeprecatedParameter`
 Warning event with the current spelling: `slave_parallel_workers` becomes
 `replica_parallel_workers`, and `master_info_repository` is gone from 8.0.23.
