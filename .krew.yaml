@@ -1,0 +1,47 @@
+apiVersion: krew.googlecontainertools.github.com/v1alpha2
+kind: Plugin
+metadata:
+  name: cnmsql
+spec:
+  version: {{ .TagName }}
+  homepage: https://cnmsql.co
+  shortDescription: Manage MySQL clusters run by the CNMSQL operator
+  description: |
+    Day-to-day operations for MySQL and MariaDB clusters managed by the
+    CNMSQL - CloudNative for MySQL operator: cluster status, switchover and
+    promotion, fencing, rolling and in-place restarts, configuration reloads,
+    backups and restores, logs, metrics and a SQL shell on any instance.
+  caveats: |
+    This plugin needs the CNMSQL operator installed in the cluster:
+      https://cnmsql.co/quickstart
+  platforms:
+  - selector:
+      matchLabels:
+        os: linux
+        arch: amd64
+    {{ addURIAndSha "https://github.com/cnmsql/cnmsql/releases/download/{{ .TagName }}/kubectl-cnmsql_{{ .TagName | trimPrefix \"v\" }}_linux_amd64.tar.gz" .TagName }}
+    bin: kubectl-cnmsql
+  - selector:
+      matchLabels:
+        os: linux
+        arch: arm64
+    {{ addURIAndSha "https://github.com/cnmsql/cnmsql/releases/download/{{ .TagName }}/kubectl-cnmsql_{{ .TagName | trimPrefix \"v\" }}_linux_arm64.tar.gz" .TagName }}
+    bin: kubectl-cnmsql
+  - selector:
+      matchLabels:
+        os: darwin
+        arch: amd64
+    {{ addURIAndSha "https://github.com/cnmsql/cnmsql/releases/download/{{ .TagName }}/kubectl-cnmsql_{{ .TagName | trimPrefix \"v\" }}_darwin_amd64.tar.gz" .TagName }}
+    bin: kubectl-cnmsql
+  - selector:
+      matchLabels:
+        os: darwin
+        arch: arm64
+    {{ addURIAndSha "https://github.com/cnmsql/cnmsql/releases/download/{{ .TagName }}/kubectl-cnmsql_{{ .TagName | trimPrefix \"v\" }}_darwin_arm64.tar.gz" .TagName }}
+    bin: kubectl-cnmsql
+  - selector:
+      matchLabels:
+        os: windows
+        arch: amd64
+    {{ addURIAndSha "https://github.com/cnmsql/cnmsql/releases/download/{{ .TagName }}/kubectl-cnmsql_{{ .TagName | trimPrefix \"v\" }}_windows_amd64.zip" .TagName }}
+    bin: kubectl-cnmsql.exe

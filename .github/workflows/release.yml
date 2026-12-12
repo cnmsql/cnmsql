@@ -82,6 +82,26 @@ jobs:
       provenance-name: kubectl-cnmsql.intoto.jsonl
       upload-assets: true
 
+  # Opens a PR on kubernetes-sigs/krew-index that bumps the cnmsql plugin to
+  # this release, rendered from .krew.yaml. Only works once the plugin has been
+  # accepted into the index; the first submission is a manual PR. Prereleases
+  # (tags with a suffix such as -rc.1) are skipped.
+  krew:
+    name: Update krew-index
+    runs-on: ubuntu-latest
+    needs: goreleaser
+    if: ${{ !contains(github.ref_name, '-') }}
+    permissions:
+      contents: read
+    steps:
+    - name: Clone the code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Open krew-index PR
+      uses: rajatjindal/krew-release-bot@c970b8a8f6dbc2f2285a26e3ae160903b87002c3 # v0.0.51
+
   announce:
     name: Announce release on PRs
     runs-on: ubuntu-latest
