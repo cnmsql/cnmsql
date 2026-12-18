@@ -8,6 +8,12 @@
 # points the nodes' containerd at them, so each image crosses the network once per
 # host. containerd falls back to the upstream when a mirror is unreachable.
 #
+# Docker Hub throttles anonymous pulls. To authenticate the docker.io mirror, set
+# E2E_DOCKERHUB_USERNAME and E2E_DOCKERHUB_TOKEN (in CI, in the runner's .env
+# file). The token is readable by anyone with access to the host's Docker daemon,
+# so use a read-only one from a dedicated account. A mirror that is already
+# running keeps its settings: `docker rm -f cnmsql-mirror-docker-io` to apply.
+#
 # The Kind configs in test/e2e enable containerd's registry config_path; this
 # script only fills it in, so a cluster created without it ignores the mirrors.
 #
@@ -50,10 +56,18 @@ up() {
 			continue
 		fi
 		docker rm -f "$name" >/dev/null 2>&1 || true
+		local auth=()
+		if [[ "$host" == docker.io && -n "${E2E_DOCKERHUB_USERNAME:-}" && -n "${E2E_DOCKERHUB_TOKEN:-}" ]]; then
+			# Passed by name, so the values stay out of the process arguments.
+			export REGISTRY_PROXY_USERNAME="$E2E_DOCKERHUB_USERNAME"
+			export REGISTRY_PROXY_PASSWORD="$E2E_DOCKERHUB_TOKEN"
+			auth=(-e REGISTRY_PROXY_USERNAME -e REGISTRY_PROXY_PASSWORD)
+		fi
 		echo "==> starting registry mirror $name for $host"
 		docker run -d --restart=always --name "$name" \
 			-v "$name:/var/lib/registry" \
 			-e REGISTRY_PROXY_REMOTEURL="$url" \
+			"${auth[@]}" \
 			-e REGISTRY_LOG_LEVEL=info \
 			-e OTEL_TRACES_EXPORTER=none \
 			"$REGISTRY_IMAGE" >/dev/null

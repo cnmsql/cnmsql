@@ -121,14 +121,20 @@ var (
 	// objectStoreImage is the S3-compatible server the backup, archiving,
 	// recovery and retention specs write to. SeaweedFS is Apache-2.0, ships a
 	// single-binary `weed server -s3`, and passes the object-store conformance
-	// suite (see docs/src/object-store.md).
-	objectStoreImage = envOr("E2E_OBJECT_STORE_IMAGE", "docker.io/chrislusf/seaweedfs:4.47")
+	// suite (see docs/src/object-store.md). The ref follows the publisher's
+	// ghcr.io mirror, not Docker Hub, which rate-limits anonymous pulls from the
+	// runners' IPs. It has the same digest as docker.io/chrislusf/seaweedfs:4.47.
+	objectStoreImage = envOr("E2E_OBJECT_STORE_IMAGE", "ghcr.io/chrislusf/seaweedfs:4.47")
 
 	// s3ClientImage is the toolbox the specs drive to read the store back. It
 	// speaks the S3 API rather than reaching into the server's internals, so an
 	// assertion still proves the operator wrote a real, readable S3 object.
-	s3ClientImage = envOr("E2E_S3_CLIENT_IMAGE", "docker.io/rclone/rclone:1.75.1")
+	// Official ghcr.io mirror of docker.io/rclone/rclone:1.75.1, same digest,
+	// for the same Hub rate-limit reasons as the object store.
+	s3ClientImage = envOr("E2E_S3_CLIENT_IMAGE", "ghcr.io/rclone/rclone:1.75.1")
 
 	// curlImage backs the small HTTP-probe Pods (instance-manager endpoints).
-	curlImage = envOr("E2E_CURL_IMAGE", "docker.io/curlimages/curl:8.22.0")
+	// quay.io/curl/curl is the curl project's mirror of docker.io/curlimages/curl,
+	// same digest, outside the Hub rate limit.
+	curlImage = envOr("E2E_CURL_IMAGE", "quay.io/curl/curl:8.22.0")
 )

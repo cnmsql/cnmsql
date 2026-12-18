@@ -680,13 +680,48 @@ func deploySharedObjectStore() {
 
 	By("waiting for the shared object store to become available")
 	_, err := kubectl("wait", "deployment/"+objectStoreName, "-n", objectStoreNamespace,
-		"--for=condition=Available", "--timeout=3m")
+		"--for=condition=Available", "--timeout=5m")
+	if err != nil {
+		dumpObjectStoreDiagnostics(objectStoreNamespace)
+	}
 	Expect(err).NotTo(HaveOccurred(), "Shared object store did not become available")
 
 	By("waiting for the shared bucket-creation Job to complete")
 	_, err = kubectl("wait", "job/"+objectStoreName+"-mkbucket", "-n", objectStoreNamespace,
 		"--for=condition=Complete", "--timeout=3m")
 	Expect(err).NotTo(HaveOccurred(), "Shared bucket-creation Job did not complete")
+}
+
+// dumpObjectStoreDiagnostics collects the state of a failing object-store
+// Deployment into the Ginkgo log: the pods, their events and full describe from
+// the API server, plus the node's view of the store image from crictl and the
+// containerd journal. A Deployment that never becomes Available is almost
+// always a Pod stuck pulling its image or crashing at start; without this dump
+// the wait fails with a bare timeout that hides which of the two it is.
+func dumpObjectStoreDiagnostics(namespace string) {
+	out, err := kubectl("get", "pods", "-n", namespace, "-o", "wide")
+	if err != nil {
+		out = err.Error()
+	}
+	_, _ = fmt.Fprintf(GinkgoWriter, "\nobject-store pods in %s:\n%s\n", namespace, out)
+
+	out, _ = kubectl("get", "events", "-n", namespace, "--sort-by=.lastTimestamp")
+	_, _ = fmt.Fprintf(GinkgoWriter, "\nobject-store events:\n%s\n", out)
+
+	out, _ = kubectl("describe", "pods", "-n", namespace, "-l", "app="+objectStoreName)
+	_, _ = fmt.Fprintf(GinkgoWriter, "\nobject-store pod describe:\n%s\n", out)
+
+	nodes, nerr := kubectl("get", "nodes", "-o", "jsonpath={.items[*].metadata.name}")
+	if nerr != nil {
+		return
+	}
+	for node := range strings.FieldsSeq(nodes) {
+		out, _ = utils.Run(exec.Command("docker", "exec", node, "crictl", "images"))
+		_, _ = fmt.Fprintf(GinkgoWriter, "\ncontainerd images on %s:\n%s\n", node, out)
+		out, _ = utils.Run(exec.Command("docker", "exec", node,
+			"journalctl", "-u", "containerd", "--no-pager", "-n", "60"))
+		_, _ = fmt.Fprintf(GinkgoWriter, "\ncontainerd journal tail on %s:\n%s\n", node, out)
+	}
 }
 
 // teardownSharedObjectStore removes the shared object-store namespace and all its
@@ -739,6 +774,9 @@ func setupPrivateObjectStore() string {
 
 	_, err := kubectl("wait", "deployment/"+objectStoreName, "-n", testNamespace,
 		"--for=condition=Available", "--timeout=3m")
+	if err != nil {
+		dumpObjectStoreDiagnostics(testNamespace)
+	}
 	Expect(err).NotTo(HaveOccurred(), "Private object store did not become available")
 	_, err = kubectl("wait", "job/"+objectStoreName+"-mkbucket", "-n", testNamespace,
 		"--for=condition=Complete", "--timeout=3m")
