@@ -34,7 +34,7 @@ import (
 
 const (
 	// renovate: datasource=docker depName=ghcr.io/cnmsql/cnmsql-proxysql
-	proxysqlImage = "ghcr.io/cnmsql/cnmsql-proxysql:3.0.13"
+	proxysqlImage = "ghcr.io/cnmsql/cnmsql-proxysql:3.0.14"
 	backendImage  = "percona/percona-server:8.0"
 	backendAlias  = "cluster-1.ns.svc"
 	backendPass   = "rootpass"
