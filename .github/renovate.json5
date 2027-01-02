@@ -45,6 +45,21 @@
       ],
       allowedVersions: '<0.2.0',
     },
+    // k8s.io v0.38 moves to sigs.k8s.io/structured-merge-diff/v7, but
+    // controller-runtime v0.25.x still builds against v6, so its fake client
+    // stops compiling. Lift this with the controller-runtime release that
+    // supports k8s.io v0.38.
+    {
+      matchPackageNames: [
+        'k8s.io/api',
+        'k8s.io/apiextensions-apiserver',
+        'k8s.io/apimachinery',
+        'k8s.io/cli-runtime',
+        'k8s.io/client-go',
+        'k8s.io/streaming',
+      ],
+      allowedVersions: '<0.38.0',
+    },
     // kustomize api/kyaml v0.21.3 and kube-openapi after 2026-08-21 move to
     // sigs.k8s.io/structured-merge-diff/v7, but k8s.io/apimachinery v0.37.x
     // still builds against v6, so the module stops compiling. Lift both rules
